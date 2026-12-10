@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
+
+from prismeval.config import Settings, get_settings
+from prismeval.db.engine import create_engine, create_session_factory
+from prismeval.errors import (
+    ArtifactNotFoundError,
+    ArtifactPathError,
+    ConflictError,
+    NotFoundError,
+    PrismEvalError,
+    ValidationError,
+)
+
+from .routers import datasets, health, runs
+
+_ERROR_STATUS: dict[type[PrismEvalError], int] = {
+    NotFoundError: status.HTTP_404_NOT_FOUND,
+    ArtifactNotFoundError: status.HTTP_404_NOT_FOUND,
+    ConflictError: status.HTTP_409_CONFLICT,
+    ValidationError: 422,
+    ArtifactPathError: status.HTTP_400_BAD_REQUEST,
+}
+
+
+async def domain_error_response(_request: Request, error: Exception) -> JSONResponse:
+    code = next(code for kind, code in _ERROR_STATUS.items() if isinstance(error, kind))
+    return JSONResponse(status_code=code, content={"detail": str(error)})
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = create_engine(settings.database_url)
+        try:
+            async with Redis.from_url(settings.redis_url) as redis:
+                app.state.engine = engine
+                app.state.session_factory = create_session_factory(engine)
+                app.state.redis = redis
+                yield
+        finally:
+            await engine.dispose()
+
+    app = FastAPI(title="PrismEval", lifespan=lifespan)
+    for error_type in _ERROR_STATUS:
+        app.add_exception_handler(error_type, domain_error_response)
+    app.include_router(health.router)
+    app.include_router(datasets.router, prefix="/api/v1")
+    app.include_router(runs.router, prefix="/api/v1")
+    return app
