@@ -401,7 +401,11 @@ class WorkerPool:
             return
         try:
             async with asyncio.timeout(state.claimed.timeout_seconds):
-                await state.runner.cleanup(state.claimed.trial_id, state.claimed.artifact_prefix)
+                await state.runner.cleanup(
+                    state.claimed.trial_id,
+                    state.claimed.artifact_prefix,
+                    attempt=state.claimed.attempt,
+                )
         except Exception:
             logger.exception("Trial cleanup failed", extra=state.log_context)
 
@@ -409,4 +413,6 @@ class WorkerPool:
         if reclaimed.runner_type is not None:
             runner = self._runner_lookup.get(reclaimed.runner_type.value)
             async with asyncio.timeout(self._settings.lease_seconds):
-                await runner.cleanup(reclaimed.trial_id, reclaimed.artifact_prefix)
+                await runner.cleanup(
+                    reclaimed.trial_id, reclaimed.artifact_prefix, attempt=reclaimed.attempt
+                )

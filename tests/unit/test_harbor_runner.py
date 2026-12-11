@@ -1,0 +1,560 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+
+from prismeval.errors import (
+    ExecutionTimeoutError,
+    FatalExecutionError,
+    RetryableExecutionError,
+)
+from prismeval.runner import harbor_runner
+from prismeval.runner.base import TrialExecutionRequest
+from prismeval.runner.harbor_runner import HarborRunner, matches_harbor_compose_project
+from prismeval.storage.local import LocalArtifactStore
+
+
+class FakeResult:
+    step_results = None
+
+    def __init__(
+        self, error: str | None = None, *, reward: float | None = 1, message: str = "Agent error"
+    ) -> None:
+        self.exception_info = (
+            SimpleNamespace(exception_type=error, exception_message=message) if error else None
+        )
+        self.verifier_result = (
+            SimpleNamespace(rewards={"reward": reward}) if reward is not None else None
+        )
+        self.reward_valid = reward is not None
+
+    def compute_token_cost_totals(self) -> tuple[int, int, int, float]:
+        return (20, 5, 10, 0.001)
+
+    def model_dump(self, *, mode: str) -> dict[str, Any]:
+        assert mode == "json"
+        return {"reward_valid": self.reward_valid}
+
+
+class FakeTrial:
+    def __init__(
+        self,
+        config: Any,
+        *,
+        result: FakeResult | None = None,
+        has_steps: bool = False,
+        cancel: bool = False,
+    ) -> None:
+        self.path = config.trials_dir / config.trial_name
+        self.task = SimpleNamespace(has_steps=has_steps)
+        self.result = result if result is not None else FakeResult()
+        self.agent_environment = self
+        self.hook: Callable[[Any], Awaitable[None]] | None = None
+        self.ran = False
+        self.closed = False
+        self.cancel = cancel
+
+    def add_hook(self, event: Any, hook: Callable[[Any], Awaitable[None]]) -> None:
+        assert event.name == "AGENT_END"
+        self.hook = hook
+
+    def _close_logger_handler(self) -> None:
+        self.closed = True
+
+    async def exec(self, command: str, *, timeout_sec: int) -> SimpleNamespace:
+        assert "git diff HEAD" in command
+        assert timeout_sec == 15
+        return SimpleNamespace(return_code=0, stdout="diff --git a/answer b/answer\n")
+
+    async def run(self) -> FakeResult:
+        self.ran = True
+        (self.path / "agent").mkdir(parents=True)
+        (self.path / "verifier").mkdir()
+        (self.path / "agent" / "trajectory.json").write_text(
+            json.dumps(
+                {
+                    "steps": [{"source": "user"}, {"source": "agent"}, {"source": "agent"}],
+                    "final_metrics": {"total_steps": 3},
+                }
+            )
+        )
+        (self.path / "agent" / "events.jsonl").write_bytes(b'{"type":"final"}\n')
+        (self.path / "verifier" / "test-stdout.txt").write_text("passed")
+        if self.hook is not None:
+            await self.hook(None)
+        if self.cancel:
+            raise asyncio.CancelledError
+        return self.result
+
+
+@pytest.fixture
+def execution_request(tmp_path: Path) -> TrialExecutionRequest:
+    task_path = tmp_path / "task"
+    task_path.mkdir()
+    return TrialExecutionRequest(
+        run_id=uuid4(),
+        trial_id=uuid4(),
+        case_id=uuid4(),
+        case_external_id="calculator",
+        sample_index=0,
+        attempt=1,
+        prompt="Fix it",
+        agent_name="treejcode",
+        agent_version="v3",
+        agent_config={
+            "harbor": {
+                "agent_env": {"API_KEY": "trusted"},
+                "environment": {"override_cpus": 1},
+            }
+        },
+        input_payload={
+            "harbor": {
+                "task_path": str(task_path),
+                "environment": {"override_cpus": 2},
+                "agent_env": {"API_KEY": "case-value"},
+                "agent_import_path": "case:Override",
+                "agent": {"base_url": "https://example.invalid/"},
+            }
+        },
+        artifact_prefix="trial",
+        timeout_seconds=60,
+    )
+
+
+async def test_archives_single_trial_and_routes_treejcode(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    work_dir = tmp_path / "work"
+    store = LocalArtifactStore(tmp_path / "artifacts")
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        assert trial_id == execution_request.trial_id
+        assert config.trial_name == f"pe-{trial_id.hex[:16]}-a1"
+        assert config.task.path == Path(execution_request.input_payload["harbor"]["task_path"])
+        assert config.agent.import_path == "prismeval.runner.treejcode_agent:TreeJCodeHarborAgent"
+        assert config.agent.kwargs["agent_version"] == "v3"
+        assert config.agent.env == {"API_KEY": "trusted"}
+        assert config.agent.base_url is None
+        assert config.agent.override_timeout_sec == 60.0
+        assert config.environment.override_cpus == 2
+        assert config.environment.type.value == "docker"
+        assert config.environment.delete
+        runtime = await store.get_json("trial/attempt_1/harbor_runtime.json")
+        assert runtime["work_dir"] == str(config.trials_dir)
+        assert runtime["compose_project"] == f"{config.trial_name}__env"
+        return FakeTrial(config)
+
+    runner = HarborRunner(work_dir=work_dir, trial_factory=factory)
+    assert runner.requires_sandbox
+    result = await runner.run(execution_request, store)
+    assert result.exit_code == 0
+    assert result.input_tokens == 20
+    assert result.cache_read_tokens == 5
+    assert result.output_tokens == 10
+    assert result.cost_usd == Decimal("0.001")
+    assert result.turn_count == 2
+    execution = await store.get_json("trial/attempt_1/execution.json")
+    assert execution["verifier"]["primary_reward"] == 1.0
+    assert execution["verifier"]["reward_valid"]
+    assert execution["verifier"]["stdout"] == "passed"
+    assert execution["artifact_refs"] == result.metadata["artifact_refs"]
+    assert set(execution["artifact_refs"]) == {
+        "atif",
+        "verifier",
+        "patch",
+        "events",
+        "harbor_result",
+    }
+    assert (await store.get_json("trial/attempt_1/atif.json"))["final_metrics"] == {
+        "total_steps": 3
+    }
+    assert await store.get_json("trial/attempt_1/verifier.json") == execution["verifier"]
+    assert await store.get_json("trial/attempt_1/harbor_result.json") == {"reward_valid": True}
+    assert (await store.get_bytes("trial/attempt_1/patch.diff")).startswith(b"diff --git")
+    assert (await store.get_bytes("trial/attempt_1/events.jsonl")) == b'{"type":"final"}\n'
+    assert not list(work_dir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {},
+        {"task_path": "/missing/prismeval/day3"},
+        {"task_name": "org/task", "task_path": "task"},
+        {"git_url": "https://example.invalid/repo"},
+        {"task_path": "/absolute/task", "git_url": "https://example.invalid/repo"},
+        {"task_path": "task", "git_commit_id": "abc"},
+        {"task_path": "task", "task_ref": "v1"},
+    ],
+)
+async def test_rejects_invalid_task_sources(
+    tmp_path: Path, execution_request: TrialExecutionRequest, task: dict[str, Any]
+) -> None:
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        pytest.fail("Invalid task config reached Harbor")
+
+    execution_request.input_payload["harbor"] = task
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    with pytest.raises(FatalExecutionError):
+        await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+
+
+@pytest.mark.parametrize(
+    "task, expected",
+    [
+        (
+            {
+                "task_path": "remote/nonexistent",
+                "git_url": "https://example.invalid/repo",
+                "git_commit_id": "abc",
+            },
+            {
+                "path": Path("remote/nonexistent"),
+                "git_url": "https://example.invalid/repo",
+                "git_commit_id": "abc",
+            },
+        ),
+        ({"task_name": "org/task", "task_ref": "v1"}, {"name": "org/task", "ref": "v1"}),
+    ],
+)
+async def test_forwards_remote_sources_without_local_check(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    task: dict[str, Any],
+    expected: dict[str, Any],
+) -> None:
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        for key, value in expected.items():
+            assert getattr(config.task, key) == value
+        return FakeTrial(config)
+
+    execution_request.input_payload["harbor"] = task
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+
+
+async def test_rejects_treejcode_base_url(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    execution_request.agent_config["harbor"]["base_url"] = "https://example.invalid/"
+    runner = HarborRunner(work_dir=tmp_path / "work")
+    with pytest.raises(FatalExecutionError, match="TreeJCode.*base_url"):
+        await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+
+
+async def test_refuses_multistep_before_startup(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    work_dir = tmp_path / "work"
+    trials = []
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        trial = FakeTrial(config, has_steps=True)
+        trials.append(trial)
+        return trial
+
+    runner = HarborRunner(work_dir=work_dir, trial_factory=factory)
+    with pytest.raises(FatalExecutionError, match="Multi-step Harbor tasks are not supported"):
+        await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+    [trial] = trials
+    assert trial.closed
+    assert not trial.ran
+    assert not list(work_dir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "error, reward, expected",
+    [
+        ("AgentTimeoutError", None, ExecutionTimeoutError),
+        ("VerifierTimeoutError", None, ExecutionTimeoutError),
+        ("EnvironmentStartTimeoutError", None, ExecutionTimeoutError),
+        ("AgentSetupTimeoutError", None, ExecutionTimeoutError),
+        ("ApiRateLimitError", None, RetryableExecutionError),
+        ("ApiOverloadedError", None, RetryableExecutionError),
+        ("AgentAuthenticationError", None, FatalExecutionError),
+        ("NonZeroAgentExitCodeError", 0.0, None),
+        ("NonZeroAgentExitCodeError", None, FatalExecutionError),
+    ],
+)
+async def test_classifies_after_archiving(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    error: str,
+    reward: float | None,
+    expected: type[Exception] | None,
+) -> None:
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        return FakeTrial(config, result=FakeResult(error, reward=reward))
+
+    work_dir = tmp_path / "work"
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=work_dir, trial_factory=factory)
+    if expected is None:
+        result = await runner.run(execution_request, store)
+        assert result.exit_code == 1
+        assert result.metadata["primary_reward"] == 0.0
+    else:
+        with pytest.raises(expected):
+            await runner.run(execution_request, store)
+    execution = await store.get_json("trial/attempt_1/execution.json")
+    assert execution["error_type"] == error
+    assert execution["exit_code"] == 1
+    assert await store.exists("trial/attempt_1/harbor_result.json")
+    assert not list(work_dir.iterdir())
+
+
+def _write_harbor_task(path: Path, configuration: str) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "task.toml").write_text('schema_version = "1.4"\n' + configuration)
+    (path / "instruction.md").write_text("Fix the calculator")
+    (path / "environment").mkdir()
+    (path / "tests").mkdir()
+    (path / "tests" / "test.sh").write_text("#!/bin/sh\n")
+    (path / "tests" / "test.bat").write_text("@exit /b 0\n")
+
+
+@pytest.mark.parametrize(
+    "configuration, expected_error",
+    [
+        ('[[steps]]\nname = "prepare"\n', "Multi-step Harbor tasks are not supported"),
+        ('[environment]\nnetwork_mode = "no-network"\n', "agent environment.*kernel probe"),
+        (
+            '[agent]\nnetwork_mode = "allowlist"\nallowed_hosts = ["example.com"]\n',
+            "agent environment.*kernel probe",
+        ),
+        ('[verifier]\nnetwork_mode = "no-network"\n', "agent environment.*kernel probe"),
+        (
+            '[verifier.environment]\nnetwork_mode = "no-network"\n',
+            "separate verifier environment.*kernel probe",
+        ),
+        (
+            '[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "no-network"\n',
+            "separate verifier environment.*kernel probe",
+        ),
+    ],
+)
+async def test_rejects_unsupported_tasks_before_trial_create(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    configuration: str,
+    expected_error: str,
+) -> None:
+    task_dir = Path(execution_request.input_payload["harbor"]["task_path"])
+    _write_harbor_task(task_dir, configuration)
+    step = task_dir / "steps" / "prepare"
+    step.mkdir(parents=True)
+    (step / "instruction.md").write_text("Prepare the calculator")
+
+    async def create(config: Any, *, trial_id: UUID) -> FakeTrial:
+        pytest.fail("Unsafe task reached Trial.create()")
+
+    monkeypatch.setattr(harbor_runner.Trial, "create", create)
+    runner = HarborRunner(work_dir=tmp_path / "work")
+    with pytest.raises(FatalExecutionError, match=expected_error):
+        await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+
+
+@pytest.mark.parametrize(
+    "configuration, verifier_disabled",
+    [
+        ("", False),
+        ('[verifier]\nnetwork_mode = "no-network"\n', True),
+        ('[verifier.environment]\nnetwork_mode = "no-network"\n', True),
+        ('[environment]\nos = "windows"\nnetwork_mode = "no-network"\n', False),
+        (
+            '[environment]\nos = "windows"\n[verifier.environment]\nnetwork_mode = "no-network"\n',
+            False,
+        ),
+    ],
+)
+async def test_preflight_accepts_policies_without_a_kernel_probe(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    configuration: str,
+    verifier_disabled: bool,
+) -> None:
+    task_dir = Path(execution_request.input_payload["harbor"]["task_path"])
+    _write_harbor_task(task_dir, configuration)
+    execution_request.agent_config["harbor"]["verifier"] = {"disable": verifier_disabled}
+
+    async def create(config: Any, *, trial_id: UUID) -> FakeTrial:
+        assert config.task.path == task_dir
+        assert trial_id == execution_request.trial_id
+        return FakeTrial(config)
+
+    monkeypatch.setattr(harbor_runner.Trial, "create", create)
+    runner = HarborRunner(work_dir=tmp_path / "work")
+    result = await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+    assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "remote, commit, digest, expected_source",
+    [
+        (
+            {"git_url": "https://user:secret@example.invalid/repo", "task_path": "benchmarks/task"},
+            "1234",
+            None,
+            "git:benchmarks/task@1234",
+        ),
+        (
+            {"task_name": "org/task", "task_ref": "latest"},
+            None,
+            "abc123",
+            "package:org/task@sha256:abc123",
+        ),
+    ],
+)
+async def test_preflight_executes_the_same_resolved_remote_task(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    remote: dict[str, str],
+    commit: str | None,
+    digest: str | None,
+    expected_source: str,
+) -> None:
+    paths = []
+    execution_request.input_payload["harbor"] = remote
+
+    async def download(
+        self: Any, *, task_ids: list[Any], overwrite: bool, output_dir: Path, export: bool
+    ) -> SimpleNamespace:
+        [task_id] = task_ids
+        assert export
+        assert task_id.get_name().endswith("task")
+        path = output_dir / "snapshot"
+        paths.append(path)
+        _write_harbor_task(path, "")
+        return SimpleNamespace(
+            results=[SimpleNamespace(path=path, resolved_git_commit_id=commit, content_hash=digest)]
+        )
+
+    async def create(config: Any, *, trial_id: UUID) -> FakeTrial:
+        assert paths == [config.task.path]
+        assert config.task.git_url is None
+        assert config.task.name is None
+        assert config.task.source == expected_source
+        return FakeTrial(config)
+
+    monkeypatch.setattr(harbor_runner.TaskClient, "download_tasks", download)
+    monkeypatch.setattr(harbor_runner.Trial, "create", create)
+    work_dir = tmp_path / "work"
+    runner = HarborRunner(work_dir=work_dir)
+    await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+    assert not list(work_dir.iterdir())
+
+
+async def test_limits_hot_error_message_and_preserves_cold_detail(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    error_message = "\n   first line " + "a" * 600 + "\nfull command output"
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        return FakeTrial(
+            config,
+            result=FakeResult("AgentAuthenticationError", reward=None, message=error_message),
+        )
+
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    with pytest.raises(FatalExecutionError) as exc:
+        await runner.run(execution_request, store)
+    assert "first line" in str(exc.value)
+    assert len(str(exc.value)) < 400
+    assert "full command output" not in str(exc.value)
+    execution = await store.get_json("trial/attempt_1/execution.json")
+    assert execution["error_message"] == error_message
+
+
+async def test_archives_available_artifacts_when_run_cancels(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        return FakeTrial(config, result=FakeResult("CancelledError", reward=None), cancel=True)
+
+    work_dir = tmp_path / "work"
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=work_dir, trial_factory=factory)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run(execution_request, store)
+    assert await store.exists("trial/attempt_1/atif.json")
+    assert (await store.get_json("trial/attempt_1/execution.json"))[
+        "error_type"
+    ] == "CancelledError"
+    assert not list(work_dir.iterdir())
+
+
+async def test_harbor_cleanup_cannot_swallow_worker_timeout(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    worker_deadline = asyncio.timeout(None)
+
+    class TrialWithShieldedCleanup(FakeTrial):
+        async def run(self) -> FakeResult:
+            result = await super().run()
+            worker_deadline.reschedule(asyncio.get_running_loop().time())
+            with suppress(asyncio.CancelledError):
+                await asyncio.Future()
+            return result
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        return TrialWithShieldedCleanup(config)
+
+    work_dir = tmp_path / "work"
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=work_dir, trial_factory=factory)
+    with pytest.raises(TimeoutError):
+        async with worker_deadline:
+            await runner.run(execution_request, store)
+
+    execution = await store.get_json("trial/attempt_1/execution.json")
+    assert execution["error_type"] == "CancelledError"
+    assert execution["exit_code"] == 1
+    assert execution["verifier"]["primary_reward"] == 1.0
+    assert not list(work_dir.iterdir())
+
+
+async def test_attempt_cleanup_matches_exact_projects(
+    tmp_path: Path, execution_request: TrialExecutionRequest
+) -> None:
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    trial_id = execution_request.trial_id
+    name = f"pe-{trial_id.hex[:16]}-a"
+    projects = [
+        f"{name}1__env",
+        f"{name}1__verifier__trial",
+        f"{name}10__env",
+        f"{name}10__verifier__trial",
+        f"{name}2__env",
+        "unrelated__env",
+    ]
+    matched: list[str] = []
+
+    async def cleaner(matcher: Callable[[str], bool]) -> None:
+        matched[:] = [project for project in projects if matcher(project)]
+
+    for attempt in (1, 2, 10):
+        (work_dir / f"{name}{attempt}").mkdir()
+    (work_dir / "unrelated").mkdir()
+    runner = HarborRunner(work_dir=work_dir, docker_cleaner=cleaner)
+    assert matches_harbor_compose_project(projects[0], trial_id, 1)
+    assert not matches_harbor_compose_project(projects[2], trial_id, 1)
+    await runner.cleanup(trial_id, execution_request.artifact_prefix, attempt=1)
+    assert matched == projects[:2]
+    assert {path.name for path in work_dir.iterdir()} == {f"{name}2", f"{name}10", "unrelated"}
+    await runner.cleanup(trial_id, execution_request.artifact_prefix)
+    assert matched == projects[:-1]
+    assert {path.name for path in work_dir.iterdir()} == {"unrelated"}

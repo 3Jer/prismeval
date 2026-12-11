@@ -74,5 +74,7 @@ class MockRunner:
             )
         return result
 
-    async def cleanup(self, trial_id: UUID, artifact_prefix: str) -> None:
+    async def cleanup(
+        self, trial_id: UUID, artifact_prefix: str, *, attempt: int | None = None
+    ) -> None:
         return None

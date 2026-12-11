@@ -13,6 +13,7 @@ dependencies = [
     "alembic>=1.14.0",
     "redis>=5.2.0",
     "httpx>=0.27.0",
+    "harbor>=0.28.0",
 ]
 
 [project.scripts]
@@ -43,4 +44,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["integration: requires PostgreSQL and Redis"]
+markers = [
+    "integration: requires PostgreSQL and Redis",
+    "docker: requires Docker daemon and Harbor container execution",
+]

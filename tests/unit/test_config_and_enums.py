@@ -23,6 +23,7 @@ def test_settings_defaults(clean_environment: None) -> None:
         "redis_url": "redis://localhost:6379/0",
         "artifact_backend": "local",
         "artifact_dir": Path("artifacts"),
+        "harbor_work_dir": Path("/tmp/prismeval-harbor"),
         "worker_concurrency": 4,
         "sandbox_concurrency": 2,
         "lease_seconds": 60,

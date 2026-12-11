@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     artifact_backend: Literal["local"] = "local"
     artifact_dir: Path = Path("./artifacts")
+    harbor_work_dir: Path = Path("/tmp/prismeval-harbor")
     worker_concurrency: int = Field(default=4, ge=1)
     sandbox_concurrency: int = Field(default=2, ge=1)
     lease_seconds: float = Field(default=60.0, gt=0)

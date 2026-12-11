@@ -45,7 +45,9 @@ class AgentRunner(Protocol):
         self, request: TrialExecutionRequest, artifact_store: ArtifactStore
     ) -> RunnerResult: ...
 
-    async def cleanup(self, trial_id: UUID, artifact_prefix: str) -> None: ...
+    async def cleanup(
+        self, trial_id: UUID, artifact_prefix: str, *, attempt: int | None = None
+    ) -> None: ...
 
 
 class RunnerLookup(Protocol):

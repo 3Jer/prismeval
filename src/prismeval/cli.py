@@ -11,7 +11,9 @@ from redis.asyncio import Redis
 from prismeval.config import Settings
 from prismeval.db.engine import create_engine, create_session_factory
 from prismeval.grader.base import NoopGraderPipeline
+from prismeval.runner.harbor_runner import HarborRunner
 from prismeval.runner.mock_runner import MockRunner
+from prismeval.runner.protocol_runner import ProtocolRunner
 from prismeval.runner.registry import RunnerRegistry
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.rate_limiter import RedisRateLimiter
@@ -39,6 +41,8 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
         async with Redis.from_url(settings.redis_url) as redis:
             registry = RunnerRegistry()
             registry.register("mock", MockRunner())
+            registry.register("harbor", HarborRunner(settings=settings))
+            registry.register("protocol", ProtocolRunner(settings=settings))
             worker = WorkerPool(
                 settings=settings,
                 store=SchedulerStore(create_session_factory(engine)),
