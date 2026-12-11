@@ -2,20 +2,36 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import signal
+import sys
 from collections.abc import Sequence
+from pathlib import Path
+from uuid import UUID
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from prismeval.analytics.gate import ABSOLUTE_RULES, COMPARATIVE_RULES
+from prismeval.analytics.metrics import validate_bootstrap_options
+from prismeval.analytics.render import render_diff_report, render_gate_result, render_run_summary
+from prismeval.analytics.schemas import GateConfig, PassMode
+from prismeval.analytics.service import AnalyticsService
+from prismeval.api.schemas.eval_run import EvalRunCreate, EvalRunResponse
 from prismeval.config import Settings
 from prismeval.db.engine import create_engine, create_session_factory
+from prismeval.db.enums import RunnerType
+from prismeval.db.repositories import DatasetRepository, EvalRunRepository
+from prismeval.errors import ValidationError
 from prismeval.grader.pipeline import DefaultGraderPipeline
 from prismeval.runner.harbor_runner import HarborRunner
 from prismeval.runner.mock_runner import MockRunner
 from prismeval.runner.protocol_runner import ProtocolRunner
 from prismeval.runner.registry import RunnerRegistry
-from prismeval.scheduler.events import RunEventBus
+from prismeval.scheduler.events import RunEvent, RunEventBus
+from prismeval.scheduler.fsm import TERMINAL_TRIAL_STATUSES, is_run_terminal
 from prismeval.scheduler.rate_limiter import RedisRateLimiter
 from prismeval.scheduler.store import SchedulerStore
 from prismeval.scheduler.worker import WorkerPool
@@ -30,6 +46,40 @@ def _positive_int(value: str) -> int:
     return count
 
 
+async def _build_worker(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    redis: Redis,
+    store: SchedulerStore,
+    events: RunEventBus,
+    *,
+    worker_id: str | None = None,
+    enable_reaper: bool = True,
+) -> WorkerPool:
+    registry = RunnerRegistry()
+    registry.register("mock", MockRunner())
+    registry.register("harbor", HarborRunner(settings=settings))
+    registry.register("protocol", ProtocolRunner(settings=settings))
+    artifact_store = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
+    return WorkerPool(
+        settings=settings,
+        store=store,
+        runner_lookup=registry,
+        artifact_store=artifact_store,
+        event_bus=events,
+        rate_limiter=RedisRateLimiter(
+            redis,
+            rpm_limit=settings.llm_rpm_limit,
+            tpm_limit=settings.llm_tpm_limit,
+            key_prefix=settings.redis_key_prefix,
+        ),
+        grader_pipeline=DefaultGraderPipeline(sessions, artifact_store, settings),
+        worker_id=worker_id,
+        enable_reaper=enable_reaper,
+        trace_ingestor=DefaultTraceIngestor(sessions, artifact_store),
+    )
+
+
 async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reaper: bool) -> None:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -40,28 +90,15 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
     engine = create_engine(settings.database_url)
     try:
         async with Redis.from_url(settings.redis_url) as redis:
-            registry = RunnerRegistry()
-            registry.register("mock", MockRunner())
-            registry.register("harbor", HarborRunner(settings=settings))
-            registry.register("protocol", ProtocolRunner(settings=settings))
-            session_factory = create_session_factory(engine)
-            artifact_store = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
-            worker = WorkerPool(
-                settings=settings,
-                store=SchedulerStore(session_factory),
-                runner_lookup=registry,
-                artifact_store=artifact_store,
-                event_bus=RunEventBus(redis, settings.redis_key_prefix),
-                rate_limiter=RedisRateLimiter(
-                    redis,
-                    rpm_limit=settings.llm_rpm_limit,
-                    tpm_limit=settings.llm_tpm_limit,
-                    key_prefix=settings.redis_key_prefix,
-                ),
-                grader_pipeline=DefaultGraderPipeline(session_factory, artifact_store, settings),
+            sessions = create_session_factory(engine)
+            worker = await _build_worker(
+                settings,
+                sessions,
+                redis,
+                SchedulerStore(sessions),
+                RunEventBus(redis, settings.redis_key_prefix),
                 worker_id=worker_id,
                 enable_reaper=enable_reaper,
-                trace_ingestor=DefaultTraceIngestor(session_factory, artifact_store),
             )
             await worker.run_forever(stop)
     finally:
@@ -70,28 +107,256 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
             loop.remove_signal_handler(signum)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+async def _resolve_dataset(session: AsyncSession, reference: str) -> UUID:
+    try:
+        return UUID(reference)
+    except ValueError:
+        name, _, version = reference.rpartition(":")
+        if not name or not version:
+            raise ValidationError("--dataset requires a UUID or name:version") from None
+    dataset = await DatasetRepository(session).get_dataset_by_name_version(name, version)
+    return dataset.id
+
+
+async def _create_run(
+    args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
+) -> EvalRunResponse:
+    agent_config = args.agent_config
+    if agent_config.startswith("@"):
+        agent_config = await asyncio.to_thread(Path(agent_config[1:]).read_text, encoding="utf-8")
+    case_ids = (
+        [UUID(value.strip()) for value in args.case_ids.split(",")]
+        if args.case_ids is not None
+        else None
+    )
+    async with sessions() as session:
+        body = EvalRunCreate(
+            dataset_id=await _resolve_dataset(session, args.dataset),
+            name=args.name,
+            runner_type=args.runner,
+            agent_name=args.agent_name,
+            agent_version=args.agent_version,
+            agent_config=json.loads(agent_config),
+            k=args.k,
+            max_attempts=args.max_attempts,
+            timeout_seconds=args.timeout_seconds,
+            case_ids=case_ids,
+        )
+        run = await EvalRunRepository(session).create_run_with_trials(**body.model_dump())
+        return EvalRunResponse.model_validate(run)
+
+
+async def _wait_for_run(
+    run_id: UUID,
+    store: SchedulerStore,
+    events: RunEventBus,
+    poll_interval: float,
+    *,
+    wait_for_trials: bool = False,
+) -> None:
+    last_progress: tuple[str, int] | None = None
+
+    def report(event: RunEvent) -> bool:
+        nonlocal last_progress
+        completed = sum(event.counts.get(status.value, 0) for status in TERMINAL_TRIAL_STATUSES)
+        progress = event.run_status, completed
+        if progress != last_progress:
+            print(f"{run_id} {event.run_status} {completed}/{event.total_trials}", file=sys.stderr)
+            last_progress = progress
+        return is_run_terminal(event.run_status) and (
+            not wait_for_trials or completed == event.total_trials
+        )
+
+    async def snapshot() -> bool:
+        progress = await store.get_run_progress(run_id)
+        return report(RunEvent.from_progress("snapshot", progress))
+
+    if await snapshot():
+        return
+    while True:
+        try:
+            async with events.subscribe_run_events(run_id) as subscription:
+                # Catch terminal transitions committed before Redis acknowledged the subscription.
+                if await snapshot():
+                    return
+                while True:
+                    message = await subscription.get_message(
+                        ignore_subscribe_messages=True, timeout=poll_interval
+                    )
+                    if message is not None:
+                        if report(RunEvent.model_validate_json(message["data"])):
+                            return
+                    elif await snapshot():
+                        return
+        except (RedisError, OSError):
+            # Database snapshots also cover failed or missed Pub/Sub deliveries.
+            if await snapshot():
+                return
+            await asyncio.sleep(poll_interval)
+
+
+async def _run_command(
+    args: argparse.Namespace,
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+) -> int:
+    run = await _create_run(args, sessions)
+    if not (args.wait or args.inline_worker):
+        print(run.model_dump_json() if args.format == "json" else run.id)
+        return 0
+
+    store = SchedulerStore(sessions, run_id=run.id)
+    async with Redis.from_url(settings.redis_url, socket_connect_timeout=5) as redis:
+        events = RunEventBus(redis, settings.redis_key_prefix)
+        if args.inline_worker:
+            worker = await _build_worker(settings, sessions, redis, store, events)
+            stop = asyncio.Event()
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(worker.run_forever(stop))
+                try:
+                    await _wait_for_run(
+                        run.id,
+                        store,
+                        events,
+                        settings.worker_poll_interval_seconds,
+                        wait_for_trials=True,
+                    )
+                finally:
+                    stop.set()
+        else:
+            await _wait_for_run(run.id, store, events, settings.worker_poll_interval_seconds)
+
+    async with sessions() as session:
+        summary = await AnalyticsService(session).get_run_summary(run.id, args.pass_mode)
+    print(render_run_summary(summary, args.format))
+    return 0
+
+
+async def _run_analytics_command(args: argparse.Namespace, settings: Settings) -> int:
+    engine = create_engine(settings.database_url)
+    try:
+        sessions = create_session_factory(engine)
+        if args.command == "run":
+            return await _run_command(args, settings, sessions)
+
+        validate_bootstrap_options(args.bootstrap_samples, args.confidence)
+        options = {
+            "bootstrap_samples": args.bootstrap_samples,
+            "confidence": args.confidence,
+            "seed": args.seed,
+        }
+        async with sessions() as session:
+            service = AnalyticsService(session)
+            if args.command == "diff":
+                report = await service.get_run_diff(
+                    args.baseline_run_id, args.candidate_run_id, args.pass_mode, **options
+                )
+                print(render_diff_report(report, args.format))
+                return 0
+            rules = GateConfig(
+                allow_incomplete=args.allow_incomplete,
+                require_significant_drop=args.require_significant_drop,
+                **{name: getattr(args, name) for name in (*ABSOLUTE_RULES, *COMPARATIVE_RULES)},
+            )
+            result = await service.evaluate_gate(
+                args.candidate,
+                rules,
+                baseline_run_id=args.baseline,
+                pass_mode=args.pass_mode,
+                **options,
+            )
+            print(render_gate_result(result, args.format))
+            return 0 if result.passed else 1
+    finally:
+        await engine.dispose()
+
+
+def _add_concurrency_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--concurrency", type=_positive_int)
+    parser.add_argument("--sandbox-concurrency", type=_positive_int)
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="prismeval")
     commands = parser.add_subparsers(dest="command", required=True)
     worker = commands.add_parser("worker", help="Start a Trial worker pool")
-    worker.add_argument("--concurrency", type=_positive_int)
-    worker.add_argument("--sandbox-concurrency", type=_positive_int)
+    _add_concurrency_options(worker)
     worker.add_argument("--worker-id")
     worker.add_argument("--no-reaper", action="store_true")
-    args = parser.parse_args(argv)
 
-    overrides = {}
-    if args.concurrency is not None:
-        overrides["worker_concurrency"] = args.concurrency
-    if args.sandbox_concurrency is not None:
-        overrides["sandbox_concurrency"] = args.sandbox_concurrency
-    logging.basicConfig(level=logging.INFO)
-    asyncio.run(
-        _run_worker(
-            Settings(**overrides), worker_id=args.worker_id, enable_reaper=not args.no_reaper
+    run = commands.add_parser("run", help="Create and optionally execute a Run")
+    run.add_argument("--dataset", required=True)
+    run.add_argument("--name", required=True)
+    run.add_argument("--runner", type=RunnerType, choices=list(RunnerType), required=True)
+    run.add_argument("--agent-name", required=True)
+    run.add_argument("--agent-version", required=True)
+    run.add_argument("--agent-config", default="{}")
+    run.add_argument("--k", type=_positive_int, default=1)
+    run.add_argument("--max-attempts", type=_positive_int, default=3)
+    run.add_argument("--timeout-seconds", type=_positive_int, default=300)
+    run.add_argument("--case-ids")
+    run.add_argument("--wait", action="store_true")
+    run.add_argument("--inline-worker", action="store_true")
+    _add_concurrency_options(run)
+
+    diff = commands.add_parser("diff", help="Compare two Runs")
+    diff.add_argument("baseline_run_id", type=UUID)
+    diff.add_argument("candidate_run_id", type=UUID)
+    gate = commands.add_parser("gate", help="Check a Run against CI thresholds")
+    gate.add_argument("--candidate", type=UUID, required=True)
+    gate.add_argument("--baseline", type=UUID)
+    gate.add_argument("--allow-incomplete", action="store_true")
+    gate.add_argument("--require-significant-drop", action="store_true")
+    for name in (*ABSOLUTE_RULES, *COMPARATIVE_RULES):
+        threshold_type = (
+            int
+            if name in {"max_safety_violations", "max_regressions", "max_new_safety_violations"}
+            else float
         )
-    )
+        gate.add_argument(f"--{name.replace('_', '-')}", type=threshold_type)
+
+    for command in (run, diff, gate):
+        command.add_argument(
+            "--pass-mode", type=PassMode, choices=list(PassMode), default=PassMode.OVERALL
+        )
+        command.add_argument("--format", choices=("table", "json", "markdown"), default="table")
+    for command in (diff, gate):
+        command.add_argument("--bootstrap-samples", type=int, default=2000)
+        command.add_argument("--confidence", type=float, default=0.95)
+        command.add_argument("--seed", type=int, default=42)
+    return parser
+
+
+def _settings(args: argparse.Namespace) -> Settings:
+    overrides = {}
+    if getattr(args, "concurrency", None) is not None:
+        overrides["worker_concurrency"] = args.concurrency
+    if getattr(args, "sandbox_concurrency", None) is not None:
+        overrides["sandbox_concurrency"] = args.sandbox_concurrency
+    return Settings(**overrides)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code)
+
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+    if args.command == "worker":
+        asyncio.run(
+            _run_worker(_settings(args), worker_id=args.worker_id, enable_reaper=not args.no_reaper)
+        )
+        return 0
+
+    try:
+        return asyncio.run(_run_analytics_command(args, _settings(args)))
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+    except Exception as exc:
+        print(f"prismeval {args.command}: {exc}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

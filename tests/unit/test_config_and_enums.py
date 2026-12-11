@@ -31,6 +31,7 @@ def test_settings_defaults(clean_environment: None) -> None:
         "reaper_interval_seconds": 10,
         "worker_poll_interval_seconds": 0.5,
         "sse_keepalive_seconds": 15.0,
+        "cors_origins": ["http://localhost:5173", "http://127.0.0.1:5173"],
         "redis_key_prefix": "prismeval",
         "llm_rpm_limit": 60,
         "llm_tpm_limit": 120000,

@@ -78,6 +78,18 @@ class DatasetRepository:
             raise NotFoundError(f"Dataset {dataset_id} not found")
         return dataset
 
+    async def get_dataset_by_name_version(self, name: str, version: str) -> Dataset:
+        statement = (
+            select(Dataset)
+            .where(Dataset.name == name, Dataset.version == version)
+            .options(with_expression(Dataset.case_count, _CASE_COUNT))
+            .execution_options(populate_existing=True)
+        )
+        dataset = await self._session.scalar(statement)
+        if dataset is None:
+            raise NotFoundError(f"Dataset {name}:{version} not found")
+        return dataset
+
     async def list_datasets(self, limit: int = 50, offset: int = 0) -> tuple[list[Dataset], int]:
         statement = (
             select(Dataset)

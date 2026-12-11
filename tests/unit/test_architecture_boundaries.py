@@ -15,6 +15,7 @@ _ALLOWED = {
     "scheduler": _FOUNDATION | {"runner.base", "tracer", "grader.base"},
     "tracer": _FOUNDATION,
     "grader": _FOUNDATION | {"tracer"},
+    "analytics": _SHARED | {"db", "tracer", "grader"},
 }
 _HARBOR_ADAPTERS = {"runner/harbor_runner.py", "runner/treejcode_agent.py"}
 

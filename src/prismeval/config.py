@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     reaper_interval_seconds: float = Field(default=10.0, gt=0)
     worker_poll_interval_seconds: float = Field(default=0.5, gt=0)
     sse_keepalive_seconds: float = Field(default=15.0, gt=0)
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    )
     redis_key_prefix: str = "prismeval"
     llm_rpm_limit: int = 60
     llm_tpm_limit: int = 120000

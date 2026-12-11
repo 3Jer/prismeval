@@ -10,6 +10,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from prismeval.analytics.service import AnalyticsService
 from prismeval.config import Settings
 from prismeval.db.engine import probe_database
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
@@ -44,6 +45,13 @@ def get_run_repository(session: Session) -> EvalRunRepository:
 
 DatasetRepo = Annotated[DatasetRepository, Depends(get_dataset_repository)]
 RunRepo = Annotated[EvalRunRepository, Depends(get_run_repository)]
+
+
+def get_analytics_service(session: Session) -> AnalyticsService:
+    return AnalyticsService(session)
+
+
+Analytics = Annotated[AnalyticsService, Depends(get_analytics_service)]
 
 
 def get_artifact_store(request: Request) -> ArtifactStore:

@@ -107,8 +107,11 @@ class ReclaimedTrial:
 
 
 class SchedulerStore:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, session_factory: async_sessionmaker[AsyncSession], *, run_id: UUID | None = None
+    ) -> None:
         self._sessions = session_factory
+        self._run_id = run_id
 
     async def claim_next_trial(
         self,
@@ -132,6 +135,8 @@ class SchedulerStore:
         )
         if runner_types is not None:
             statement = statement.where(EvalRun.runner_type.in_(runner_types))
+        if self._run_id is not None:
+            statement = statement.where(Trial.run_id == self._run_id)
 
         async with self._sessions.begin() as session:
             row = (await session.execute(statement)).one_or_none()
@@ -295,6 +300,7 @@ class SchedulerStore:
     async def reclaim_expired_leases(self, limit: int = 50) -> list[ReclaimedTrial]:
         if limit <= 0:
             return []
+        run_filter = () if self._run_id is None else (Trial.run_id == self._run_id,)
         async with self._sessions.begin() as session:
             trials = list(
                 await session.scalars(
@@ -302,6 +308,7 @@ class SchedulerStore:
                     .where(
                         Trial.status.in_(ACTIVE_TRIAL_STATUSES),
                         Trial.lease_expires_at < func.now(),
+                        *run_filter,
                     )
                     .order_by(Trial.lease_expires_at, Trial.id)
                     .limit(limit)
@@ -317,6 +324,7 @@ class SchedulerStore:
                         .where(
                             Trial.status == TrialStatus.PENDING,
                             EvalRun.status == EvalRunStatus.CANCELLED,
+                            *run_filter,
                         )
                         .order_by(Trial.created_at, Trial.id)
                         .limit(limit - len(trials))

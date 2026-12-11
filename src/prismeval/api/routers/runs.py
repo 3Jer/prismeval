@@ -6,11 +6,13 @@ from uuid import UUID
 from fastapi import APIRouter, status
 from fastapi.responses import StreamingResponse
 
+from prismeval.analytics.schemas import PassMode
 from prismeval.db.enums import EvalRunStatus, TrialStatus
 from prismeval.scheduler.events import RunEvent, format_sse
 from prismeval.scheduler.fsm import is_run_terminal
 
-from ..deps import AppSettings, EventBus, RunRepo, Scheduler
+from ..deps import Analytics, AppSettings, EventBus, RunRepo, Scheduler
+from ..schemas.analytics import RunSummaryResponse
 from ..schemas.common import Limit, Offset, PaginatedResponse
 from ..schemas.eval_run import EvalRunCancelResponse, EvalRunCreate, EvalRunResponse, TrialResponse
 
@@ -43,6 +45,14 @@ async def list_runs(
 @router.get("/{run_id}")
 async def get_run(run_id: UUID, repository: RunRepo) -> EvalRunResponse:
     return EvalRunResponse.model_validate(await repository.get_run(run_id))
+
+
+@router.get("/{run_id}/summary")
+async def get_run_summary(
+    run_id: UUID, service: Analytics, pass_mode: PassMode = PassMode.OVERALL
+) -> RunSummaryResponse:
+    summary = await service.get_run_summary(run_id, pass_mode)
+    return RunSummaryResponse.model_validate(summary, from_attributes=True)
 
 
 @router.get("/{run_id}/trials")
