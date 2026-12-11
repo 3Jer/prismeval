@@ -74,3 +74,18 @@ class TrialResponse(ORMResponse):
     finished_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class EvalRunCancelResponse(BaseModel):
+    run: EvalRunResponse
+    cancelled_pending_trials: int
+
+
+class RunProgressResponse(ORMResponse):
+    run_id: UUID
+    status: EvalRunStatus
+    total_trials: int
+    counts: dict[TrialStatus, int]
+    started_at: datetime | None
+    completed_at: datetime | None
+    updated_at: datetime

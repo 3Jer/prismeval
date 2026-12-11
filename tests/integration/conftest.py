@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -17,7 +19,7 @@ from prismeval.db.engine import create_engine
 
 
 @pytest.fixture(scope="session")
-def integration_settings() -> Settings:
+def _test_settings() -> Settings:
     settings = Settings()
     test_url = make_url(settings.test_database_url)
     dev_database = make_url(settings.database_url).database
@@ -34,6 +36,11 @@ def integration_settings() -> Settings:
     config.set_main_option("sqlalchemy.url", settings.test_database_url.replace("%", "%%"))
     command.upgrade(config, "head")
     return settings.model_copy(update={"database_url": settings.test_database_url})
+
+
+@pytest.fixture
+def integration_settings(_test_settings: Settings) -> Settings:
+    return _test_settings.model_copy(update={"redis_key_prefix": f"prismeval:test:{uuid4().hex}"})
 
 
 @pytest.fixture(autouse=True)
@@ -62,3 +69,13 @@ async def client(integration_settings: Settings) -> AsyncIterator[AsyncClient]:
         AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
     ):
         yield client
+
+
+@pytest.fixture
+async def redis_client(integration_settings: Settings) -> AsyncIterator[Redis]:
+    async with Redis.from_url(integration_settings.redis_url) as redis:
+        try:
+            yield redis
+        finally:
+            async for key in redis.scan_iter(match=f"{integration_settings.redis_key_prefix}:*"):
+                await redis.delete(key)

@@ -10,8 +10,11 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from prismeval.config import Settings
 from prismeval.db.engine import probe_database
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
+from prismeval.scheduler.events import RunEventBus
+from prismeval.scheduler.store import SchedulerStore
 
 from .schemas.common import DependencyStatus, HealthResponse
 
@@ -65,3 +68,20 @@ async def get_health(request: Request) -> HealthResponse:
         postgres=postgres,
         redis=redis,
     )
+
+
+def get_scheduler_store(request: Request) -> SchedulerStore:
+    return request.app.state.scheduler_store
+
+
+def get_event_bus(request: Request) -> RunEventBus:
+    return request.app.state.event_bus
+
+
+def get_app_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+Scheduler = Annotated[SchedulerStore, Depends(get_scheduler_store)]
+EventBus = Annotated[RunEventBus, Depends(get_event_bus)]
+AppSettings = Annotated[Settings, Depends(get_app_settings)]

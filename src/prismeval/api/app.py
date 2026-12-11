@@ -13,10 +13,13 @@ from prismeval.errors import (
     ArtifactNotFoundError,
     ArtifactPathError,
     ConflictError,
+    InvalidStateTransitionError,
     NotFoundError,
     PrismEvalError,
     ValidationError,
 )
+from prismeval.scheduler.events import RunEventBus
+from prismeval.scheduler.store import SchedulerStore
 
 from .routers import datasets, health, runs
 
@@ -24,6 +27,7 @@ _ERROR_STATUS: dict[type[PrismEvalError], int] = {
     NotFoundError: status.HTTP_404_NOT_FOUND,
     ArtifactNotFoundError: status.HTTP_404_NOT_FOUND,
     ConflictError: status.HTTP_409_CONFLICT,
+    InvalidStateTransitionError: status.HTTP_409_CONFLICT,
     ValidationError: 422,
     ArtifactPathError: status.HTTP_400_BAD_REQUEST,
 }
@@ -45,6 +49,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.engine = engine
                 app.state.session_factory = create_session_factory(engine)
                 app.state.redis = redis
+                app.state.settings = settings
+                app.state.scheduler_store = SchedulerStore(app.state.session_factory)
+                app.state.event_bus = RunEventBus(redis, settings.redis_key_prefix)
                 yield
         finally:
             await engine.dispose()

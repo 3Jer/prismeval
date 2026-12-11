@@ -18,11 +18,14 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     artifact_backend: Literal["local"] = "local"
     artifact_dir: Path = Path("./artifacts")
-    worker_concurrency: int = 4
-    sandbox_concurrency: int = 2
-    lease_seconds: int = 60
-    heartbeat_interval_seconds: int = 15
-    reaper_interval_seconds: int = 10
+    worker_concurrency: int = Field(default=4, ge=1)
+    sandbox_concurrency: int = Field(default=2, ge=1)
+    lease_seconds: float = Field(default=60.0, gt=0)
+    heartbeat_interval_seconds: float = Field(default=15.0, gt=0)
+    reaper_interval_seconds: float = Field(default=10.0, gt=0)
+    worker_poll_interval_seconds: float = Field(default=0.5, gt=0)
+    sse_keepalive_seconds: float = Field(default=15.0, gt=0)
+    redis_key_prefix: str = "prismeval"
     llm_rpm_limit: int = 60
     llm_tpm_limit: int = 120000
     judge_model: str = "gpt-4o-mini"

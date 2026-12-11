@@ -43,3 +43,15 @@ class RateLimitExceededError(PrismEvalError):
 
 class ExecutionTimeoutError(PrismEvalError):
     pass
+
+
+class RetryableExecutionError(PrismEvalError):
+    pass
+
+
+class FatalExecutionError(PrismEvalError):
+    pass
+
+
+class RunnerNotFoundError(FatalExecutionError):
+    pass

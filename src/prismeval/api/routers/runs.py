@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from uuid import UUID
 
 from fastapi import APIRouter, status
+from fastapi.responses import StreamingResponse
 
 from prismeval.db.enums import EvalRunStatus, TrialStatus
+from prismeval.scheduler.events import RunEvent, format_sse
+from prismeval.scheduler.fsm import is_run_terminal
 
-from ..deps import RunRepo
+from ..deps import AppSettings, EventBus, RunRepo, Scheduler
 from ..schemas.common import Limit, Offset, PaginatedResponse
-from ..schemas.eval_run import EvalRunCreate, EvalRunResponse, TrialResponse
+from ..schemas.eval_run import EvalRunCancelResponse, EvalRunCreate, EvalRunResponse, TrialResponse
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -56,4 +60,56 @@ async def list_trials(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.post("/{run_id}/cancel")
+async def cancel_run(
+    run_id: UUID,
+    store: Scheduler,
+    events: EventBus,
+) -> EvalRunCancelResponse:
+    run, cancelled_count, progress = await store.cancel_run(run_id)
+    await events.publish_cancellation(progress)
+    return EvalRunCancelResponse(
+        run=EvalRunResponse.model_validate(run),
+        cancelled_pending_trials=cancelled_count,
+    )
+
+
+@router.get("/{run_id}/events", response_class=StreamingResponse)
+async def run_events(
+    run_id: UUID,
+    store: Scheduler,
+    events: EventBus,
+    settings: AppSettings,
+) -> StreamingResponse:
+    await store.get_run_progress(run_id)
+
+    async def stream() -> AsyncIterator[str]:
+        async with events.subscribe_run_events(run_id) as subscription:
+            progress = await store.get_run_progress(run_id)
+            event = RunEvent.from_progress("snapshot", progress)
+            yield format_sse(event)
+            while event.event_type == "trial_updated" or not is_run_terminal(event.run_status):
+                message = await subscription.get_message(
+                    ignore_subscribe_messages=True, timeout=settings.sse_keepalive_seconds
+                )
+                if message is not None:
+                    event = RunEvent.model_validate_json(message["data"])
+                    yield format_sse(event)
+                else:
+                    # A Worker can exit after committing a transition and before publishing it.
+                    progress = await store.get_run_progress(run_id)
+                    event = RunEvent.from_progress("run_updated", progress)
+                    if is_run_terminal(event.run_status):
+                        yield format_sse(event)
+                    else:
+                        yield ": keepalive\n\n"
+            yield format_sse(event.model_copy(update={"event_type": "done", "trial": None}))
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
