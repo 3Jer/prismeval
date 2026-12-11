@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from prismeval.config import Settings
 from prismeval.db.engine import probe_database
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
+from prismeval.grader.pipeline import DefaultGraderPipeline
+from prismeval.grader.query import GradeQueryService
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.store import SchedulerStore
 from prismeval.storage.base import ArtifactStore
@@ -103,3 +105,15 @@ def get_app_settings(request: Request) -> Settings:
 Scheduler = Annotated[SchedulerStore, Depends(get_scheduler_store)]
 EventBus = Annotated[RunEventBus, Depends(get_event_bus)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
+
+
+def get_grade_query_service(session: Session) -> GradeQueryService:
+    return GradeQueryService(session)
+
+
+def get_grader_pipeline(request: Request) -> DefaultGraderPipeline:
+    return request.app.state.grader_pipeline
+
+
+GradeQuery = Annotated[GradeQueryService, Depends(get_grade_query_service)]
+GraderPipelineDep = Annotated[DefaultGraderPipeline, Depends(get_grader_pipeline)]

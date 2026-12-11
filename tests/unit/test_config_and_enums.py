@@ -35,6 +35,8 @@ def test_settings_defaults(clean_environment: None) -> None:
         "llm_rpm_limit": 60,
         "llm_tpm_limit": 120000,
         "judge_model": "gpt-4o-mini",
+        "judge_timeout_seconds": 30.0,
+        "judge_max_retries": 2,
         "openai_api_key": None,
         "openai_base_url": None,
     }

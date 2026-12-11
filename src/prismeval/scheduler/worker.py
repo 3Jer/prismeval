@@ -317,6 +317,9 @@ class WorkerPool:
                 claimed.trial_id,
                 claimed.artifact_prefix,
                 claimed.case_grader_config,
+                attempt=claimed.attempt,
+                lease_owner=self.worker_id,
+                expected_status=TrialStatus.GRADING,
             )
 
     async def _finish_error(self, state: _Execution, error: Exception) -> None:

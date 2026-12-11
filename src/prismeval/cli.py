@@ -10,7 +10,7 @@ from redis.asyncio import Redis
 
 from prismeval.config import Settings
 from prismeval.db.engine import create_engine, create_session_factory
-from prismeval.grader.base import NoopGraderPipeline
+from prismeval.grader.pipeline import DefaultGraderPipeline
 from prismeval.runner.harbor_runner import HarborRunner
 from prismeval.runner.mock_runner import MockRunner
 from prismeval.runner.protocol_runner import ProtocolRunner
@@ -58,7 +58,7 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
                     tpm_limit=settings.llm_tpm_limit,
                     key_prefix=settings.redis_key_prefix,
                 ),
-                grader_pipeline=NoopGraderPipeline(),
+                grader_pipeline=DefaultGraderPipeline(session_factory, artifact_store, settings),
                 worker_id=worker_id,
                 enable_reaper=enable_reaper,
                 trace_ingestor=DefaultTraceIngestor(session_factory, artifact_store),

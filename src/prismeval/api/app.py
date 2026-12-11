@@ -14,11 +14,13 @@ from prismeval.errors import (
     ArtifactNotFoundError,
     ArtifactPathError,
     ConflictError,
+    GradingError,
     InvalidStateTransitionError,
     NotFoundError,
     PrismEvalError,
     ValidationError,
 )
+from prismeval.grader.pipeline import DefaultGraderPipeline
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.store import SchedulerStore
 from prismeval.storage.local import LocalArtifactStore
@@ -31,6 +33,7 @@ _ERROR_STATUS: dict[type[PrismEvalError], int] = {
     ConflictError: status.HTTP_409_CONFLICT,
     InvalidStateTransitionError: status.HTTP_409_CONFLICT,
     ValidationError: 422,
+    GradingError: status.HTTP_502_BAD_GATEWAY,
     ArtifactPathError: status.HTTP_400_BAD_REQUEST,
 }
 
@@ -56,6 +59,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.event_bus = RunEventBus(redis, settings.redis_key_prefix)
                 app.state.artifact_store = await asyncio.to_thread(
                     LocalArtifactStore, settings.artifact_dir
+                )
+                app.state.grader_pipeline = DefaultGraderPipeline(
+                    app.state.session_factory, app.state.artifact_store, settings
                 )
                 yield
         finally:

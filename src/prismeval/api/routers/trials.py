@@ -7,8 +7,9 @@ from fastapi import APIRouter
 
 from prismeval.db.enums import SpanType
 
-from ..deps import RunRepo, TraceQuery
+from ..deps import GradeQuery, GraderPipelineDep, RunRepo, TraceQuery
 from ..schemas.eval_run import TrialResponse
+from ..schemas.grade import TrialGradesResponse, TrialRegradeRequest
 from ..schemas.trace import SpanPayloadResponse, TrialTraceResponse
 
 router = APIRouter(prefix="/trials", tags=["trials"])
@@ -34,3 +35,24 @@ async def get_trial_trace(
 async def get_span_payload(trial_id: UUID, span_id: str, query: TraceQuery) -> SpanPayloadResponse:
     result = await query.get_span_payload(trial_id, span_id)
     return SpanPayloadResponse.model_validate(result, from_attributes=True)
+
+
+@router.get("/{trial_id}/grades", response_model=TrialGradesResponse)
+async def get_trial_grades(trial_id: UUID, query: GradeQuery) -> TrialGradesResponse:
+    return TrialGradesResponse.model_validate(
+        await query.get_trial_grades(trial_id),
+        from_attributes=True,
+    )
+
+
+@router.post("/{trial_id}/regrade", response_model=TrialGradesResponse)
+async def regrade_trial(
+    trial_id: UUID,
+    pipeline: GraderPipelineDep,
+    request: TrialRegradeRequest | None = None,
+) -> TrialGradesResponse:
+    result = await pipeline.regrade_trial(
+        trial_id,
+        grader_config_override=request.grader_config if request else None,
+    )
+    return TrialGradesResponse.model_validate(result, from_attributes=True)

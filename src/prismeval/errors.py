@@ -59,3 +59,7 @@ class RunnerNotFoundError(FatalExecutionError):
 
 class TraceParseError(PrismEvalError):
     pass
+
+
+class GradingError(PrismEvalError):
+    pass

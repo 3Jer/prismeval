@@ -273,6 +273,10 @@ async def test_worker_execution_outcomes(
             trial_id: UUID,
             artifact_prefix: str,
             grader_config: dict[str, Any],
+            *,
+            attempt: int | None = None,
+            lease_owner: str | None = None,
+            expected_status: TrialStatus | None = None,
         ) -> GradeSummary:
             raise self._error()
 

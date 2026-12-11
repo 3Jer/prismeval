@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     llm_rpm_limit: int = 60
     llm_tpm_limit: int = 120000
     judge_model: str = "gpt-4o-mini"
+    judge_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    judge_max_retries: int = Field(default=2, ge=0)
     openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     openai_base_url: str | None = Field(default=None, validation_alias="OPENAI_BASE_URL")
 
