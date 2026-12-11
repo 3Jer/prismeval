@@ -250,12 +250,12 @@ class TraceIngestResult(BaseModel):
 - 输入：`atif: dict[str, Any]`（ATIF-v1.8 字典）、`context`、`verifier: dict | None`、`patch_diff: str | None`、`event_latencies: dict[int, int] | None`。
 - 首条 `source == "user"` Step 的 `message` 作为 `TRIAL` 根 Span 冷 Payload 的 `instruction`（若缺失则回退 `request.prompt`）。
 - 每个 `source == "agent"` Step：
-  - 若 `llm_call_count == 0` 且无 `tool_calls` 与 `metrics`（如 `TreeJCode` 的 `final` Step）：将 `message` 更新为 `TRIAL` 根 Span 的 `output_summary`，不生成冗余空 `LLM_CALL`。
+  - 若 `llm_call_count == 0` 且无 `tool_calls`、`metrics` 或 `observation.results`（如 `TreeJCode` 的 `final` Step）：将 `message` 更新为 `TRIAL` 根 Span 的 `output_summary`。
   - 其余 `source == "agent"` Step：
     - 生成 1 个 `TURN` Span（挂在 `TRIAL` 下）；
-    - 生成 1 个 `LLM_CALL` Span（挂在 `TURN` 下）：映射 `model_name`、`metrics`（`prompt_tokens -> input_tokens`、`completion_tokens -> output_tokens`、`cached_tokens -> cache_read_tokens`、`cache_write_tokens / cache_creation_input_tokens -> cache_write_tokens`、`cost_usd -> cost_usd`）、`reasoning_content`、`message`、`tool_calls`；
+    - 若 `llm_call_count` 非零或缺失，生成 1 个 `LLM_CALL` Span（挂在 `TURN` 下），映射 `model_name`、`metrics`（`prompt_tokens -> input_tokens`、`completion_tokens -> output_tokens`、`cached_tokens -> cache_read_tokens`、`cache_write_tokens / cache_creation_input_tokens -> cache_write_tokens`、`cost_usd -> cost_usd`）、`reasoning_content`、`message`、`tool_calls`。值为 0 的确定性调度保留该轮的工具和子代理 Span；
     - 对该 Step 的每个 `tool_call`（`tool_call_id`, `function_name`, `arguments`）：关联同一 Step `observation.results` 中 `source_call_id == tool_call_id` 的结果，生成 `TOOL_CALL` Span（挂在 `TURN` 下），根据 `observation_result.extra.is_error` 设置 `status = ERROR | OK`；
-    - 若 `observation_result` 含有 `subagent_trajectory_ref`（列表或字符串）：为每个引用生成 `SUBAGENT` Span（挂在 `TURN` 下）。
+    - 若 `observation_result` 含有 `subagent_trajectory_ref`，为每个引用生成 `SUBAGENT` Span（挂在 `TURN` 下）。对 Harbor 的对象数组优先取 `trajectory_id`，其次取 `trajectory_path`。同时兼容单个字符串和字符串数组。
 - 扩展事件（`atif.get("extra", {}).get("events")`）：
   - `type == "compact_event"` → 生成 `COMPACT_EVENT` Span（若含有效 `turn` 且对应 `TURN` 存在则挂在 `TURN` 下，否则挂在 `TRIAL` 下）；
   - `type == "subagent"` → 生成 `SUBAGENT` Span（同上挂接规则）。

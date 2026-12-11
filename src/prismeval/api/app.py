@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -20,8 +21,9 @@ from prismeval.errors import (
 )
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.store import SchedulerStore
+from prismeval.storage.local import LocalArtifactStore
 
-from .routers import datasets, health, runs
+from .routers import datasets, health, runs, trials
 
 _ERROR_STATUS: dict[type[PrismEvalError], int] = {
     NotFoundError: status.HTTP_404_NOT_FOUND,
@@ -52,6 +54,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.settings = settings
                 app.state.scheduler_store = SchedulerStore(app.state.session_factory)
                 app.state.event_bus = RunEventBus(redis, settings.redis_key_prefix)
+                app.state.artifact_store = await asyncio.to_thread(
+                    LocalArtifactStore, settings.artifact_dir
+                )
                 yield
         finally:
             await engine.dispose()
@@ -62,4 +67,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(datasets.router, prefix="/api/v1")
     app.include_router(runs.router, prefix="/api/v1")
+    app.include_router(trials.router, prefix="/api/v1")
     return app

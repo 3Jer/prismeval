@@ -14,6 +14,7 @@ from prismeval.config import Settings
 from prismeval.db.enums import EvalRunStatus, TrialStatus
 from prismeval.errors import (
     ExecutionTimeoutError,
+    FatalExecutionError,
     LeaseLostError,
     RateLimitExceededError,
     RetryableExecutionError,
@@ -21,6 +22,7 @@ from prismeval.errors import (
 from prismeval.grader.base import GraderPipeline, NoopGraderPipeline
 from prismeval.runner.base import AgentRunner, RunnerLookup, RunnerResult, TrialExecutionRequest
 from prismeval.storage.base import ArtifactStore
+from prismeval.tracer import NoopTraceIngestor, TraceIngestor, TraceIngestRequest
 
 from .events import RunEvent, RunEventBus, TrialEventPayload
 from .fsm import ACTIVE_TRIAL_STATUSES, resolve_retry_or_fail
@@ -65,7 +67,7 @@ class _Execution:
             raise asyncio.CancelledError
 
     async def perform[T](self, operation: Coroutine[Any, Any, T]) -> T:
-        # Only the Runner/Grader task gets cancelled by control messages.
+        # Cancel the active operation on a control message.
         # Database transitions continue under the per-Trial lock.
         self.operation = asyncio.create_task(operation)
         if self.lease_lost or self.run_cancelled:
@@ -88,6 +90,7 @@ class WorkerPool:
         grader_pipeline: GraderPipeline | None = None,
         worker_id: str | None = None,
         enable_reaper: bool = True,
+        trace_ingestor: TraceIngestor | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -96,6 +99,7 @@ class WorkerPool:
         self._event_bus = event_bus
         self._rate_limiter = rate_limiter
         self._grader = grader_pipeline if grader_pipeline is not None else NoopGraderPipeline()
+        self._trace_ingestor = trace_ingestor if trace_ingestor is not None else NoopTraceIngestor()
         self.worker_id = (
             worker_id
             if worker_id is not None
@@ -239,51 +243,32 @@ class WorkerPool:
                     ),
                 )
                 state.check_active()
+                await state.perform(self._ingest_trace(claimed, state.status, result=result))
+                state.check_active()
                 await state.perform(self._grade(claimed))
                 state.check_active()
                 await self._transition(state, TrialStatus.SUCCEEDED)
                 if state.status == TrialStatus.CANCELLED:
                     await self._cleanup(state)
-            except asyncio.CancelledError:
+            except LeaseLostError:
                 await self._cleanup(state)
-                task = asyncio.current_task()
-                if task is not None and task.cancelling():
-                    raise
+                logger.warning("Stopped after losing trial lease", extra=state.log_context)
+            except Exception as exc:
+                await self._finish_error(state, exc)
+        except asyncio.CancelledError:
+            await self._cleanup(state)
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            try:
                 if state.lease_lost or state.run_cancelled:
                     await self._finish_cancelled(state)
                 else:
                     await self._transition(state, TrialStatus.FAILED, error_type="CancelledError")
             except LeaseLostError:
-                await self._cleanup(state)
-                logger.warning("Stopped after losing trial lease", extra=state.log_context)
-            except Exception as exc:
-                await self._cleanup(state)
-                if state.lease_lost or state.run_cancelled:
-                    await self._finish_cancelled(state)
-                elif isinstance(exc, (TimeoutError, ExecutionTimeoutError)):
-                    if state.status == TrialStatus.RUNNING:
-                        await self._transition(
-                            state, TrialStatus.TIMEOUT, error_type="ExecutionTimeout"
-                        )
-                    else:
-                        await self._transition(
-                            state, TrialStatus.FAILED, error_type="GradingTimeout"
-                        )
-                elif isinstance(exc, (RetryableExecutionError, RateLimitExceededError)):
-                    target = resolve_retry_or_fail(
-                        state.status, attempt=claimed.attempt, max_attempts=claimed.max_attempts
-                    )
-                    await self._transition(
-                        state, target, error_type=type(exc).__name__, error_message=str(exc)
-                    )
-                else:
-                    logger.exception("Trial execution failed", extra=state.log_context)
-                    await self._transition(
-                        state,
-                        TrialStatus.FAILED,
-                        error_type=type(exc).__name__,
-                        error_message=str(exc),
-                    )
+                logger.warning("Trial outcome rejected by lease fencing", extra=state.log_context)
+            except Exception:
+                logger.exception("Failed to persist trial outcome", extra=state.log_context)
         except LeaseLostError:
             logger.warning("Trial outcome rejected by lease fencing", extra=state.log_context)
         except Exception:
@@ -332,6 +317,79 @@ class WorkerPool:
                 claimed.trial_id,
                 claimed.artifact_prefix,
                 claimed.case_grader_config,
+            )
+
+    async def _finish_error(self, state: _Execution, error: Exception) -> None:
+        if state.lease_lost or state.run_cancelled:
+            await self._cleanup(state)
+            await self._finish_cancelled(state)
+            return
+
+        error_type = type(error).__name__
+        error_message = str(error)
+        timed_out = isinstance(error, (TimeoutError, ExecutionTimeoutError))
+        retryable = isinstance(error, (RetryableExecutionError, RateLimitExceededError))
+        if timed_out:
+            running = state.status == TrialStatus.RUNNING
+            target = TrialStatus.TIMEOUT if running else TrialStatus.FAILED
+            error_type = "ExecutionTimeout" if running else "GradingTimeout"
+            error_message = None
+        elif retryable:
+            target = resolve_retry_or_fail(
+                state.status, attempt=state.claimed.attempt, max_attempts=state.claimed.max_attempts
+            )
+        else:
+            target = TrialStatus.FAILED
+            logger.exception("Trial execution failed", extra=state.log_context)
+
+        try:
+            if (
+                state.status == TrialStatus.RUNNING
+                and target in (TrialStatus.TIMEOUT, TrialStatus.FAILED)
+                and (timed_out or retryable or isinstance(error, FatalExecutionError))
+            ):
+                await self._ingest_trace_best_effort(state, error)
+        finally:
+            await self._cleanup(state)
+        state.check_active()
+        await self._transition(state, target, error_type=error_type, error_message=error_message)
+
+    async def _ingest_trace(
+        self,
+        claimed: ClaimedTrial,
+        status: TrialStatus,
+        *,
+        result: RunnerResult | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        metrics = result.model_dump(exclude={"output_summary", "metadata"}) if result else {}
+        await self._trace_ingestor.ingest(
+            TraceIngestRequest(
+                trial_id=claimed.trial_id,
+                run_id=claimed.run_id,
+                attempt=claimed.attempt,
+                artifact_prefix=claimed.artifact_prefix,
+                runner_type=claimed.runner_type,
+                agent_name=claimed.agent_name,
+                agent_version=claimed.agent_version,
+                prompt=claimed.case_prompt,
+                lease_owner=self.worker_id,
+                expected_status=status,
+                error_type=type(error).__name__ if error is not None else None,
+                error_message=str(error) if error is not None else None,
+                **metrics,
+            )
+        )
+
+    async def _ingest_trace_best_effort(self, state: _Execution, error: Exception) -> None:
+        try:
+            async with asyncio.timeout(min(10, state.claimed.timeout_seconds)):
+                await state.perform(self._ingest_trace(state.claimed, state.status, error=error))
+        except LeaseLostError:
+            raise
+        except Exception:
+            logger.warning(
+                "Could not persist partial Trial trace", exc_info=True, extra=state.log_context
             )
 
     async def _transition(

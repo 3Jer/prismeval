@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from typing import Any
+
+from prismeval.errors import TraceParseError
+
+from .schema import (
+    SpanBuilder,
+    SpanRecord,
+    TraceIngestRequest,
+    integer,
+    object_fields,
+    objects,
+    usage_fields,
+)
+
+
+def parse_atif_to_spans(
+    atif: dict[str, Any],
+    context: TraceIngestRequest,
+    verifier: dict[str, Any] | None = None,
+    patch_diff: str | None = None,
+    event_latencies: dict[int, int] | None = None,
+    *,
+    execution: dict[str, Any] | None = None,
+) -> list[SpanRecord]:
+    steps = atif.get("steps") if isinstance(atif, dict) else None
+    if (
+        not isinstance(steps, list)
+        or not steps
+        or any(
+            not isinstance(step, dict) or step.get("source") not in ("user", "system", "agent")
+            for step in steps
+        )
+    ):
+        raise TraceParseError("Invalid steps in atif.json")
+    agent = object_fields(atif.get("agent"))
+    context = context.model_copy(
+        update={
+            "agent_name": context.agent_name or agent.get("name"),
+            "agent_version": context.agent_version or agent.get("version"),
+        }
+    )
+    extensions = objects(object_fields(atif.get("extra")).get("events"))
+    builder = SpanBuilder(
+        context,
+        "atif",
+        (item.get("timestamp") for item in (*steps, *extensions)),
+        execution=execution,
+        verifier=verifier,
+        patch_diff=patch_diff,
+    )
+    first_user = next((step.get("message") for step in steps if step["source"] == "user"), None)
+    if first_user is not None:
+        builder.root_payload["instruction"] = first_user
+
+    turn = 0
+    for step in steps:
+        if step["source"] != "agent":
+            continue
+        tool_calls = objects(step.get("tool_calls"))
+        results = objects(object_fields(step.get("observation")).get("results"))
+        dispatch_only = step.get("llm_call_count") == 0
+        if dispatch_only and not tool_calls and not step.get("metrics") and not results:
+            if step.get("message") is not None:
+                builder.root_payload["output_summary"] = step["message"]
+            builder.record_final_time(step.get("timestamp"))
+            continue
+        turn += 1
+        at = step.get("timestamp")
+        builder.turn(turn, at=at, step_id=integer(step.get("step_id")))
+        if not dispatch_only:
+            metrics = object_fields(step.get("metrics"))
+            builder.llm(
+                turn,
+                model=step.get("model_name") or agent.get("model_name"),
+                usage=usage_fields(metrics, object_fields(metrics.get("extra"))),
+                tool_calls=tool_calls,
+                message=step.get("message"),
+                reasoning=step.get("reasoning_content"),
+                at=at,
+                latency=step.get("latency_ms", (event_latencies or {}).get(turn)),
+            )
+        for call in tool_calls:
+            call_id = call.get("tool_call_id")
+            result = next((item for item in results if item.get("source_call_id") == call_id), {})
+            extra = object_fields(result.get("extra"))
+            builder.tool(
+                turn,
+                call_id=call_id,
+                name=call.get("function_name"),
+                arguments=call.get("arguments"),
+                output=result.get("content"),
+                is_error=extra.get("is_error") is True,
+                latency=extra.get("latency_ms"),
+            )
+        for result in results:
+            refs = result.get("subagent_trajectory_ref")
+            for ref in refs if isinstance(refs, list) else [refs]:
+                if isinstance(ref, str) and ref:
+                    builder.extension("subagent", {"subagent_ref": ref}, turn, None)
+                elif isinstance(ref, dict):
+                    builder.extension(
+                        "subagent", {**object_fields(ref.get("extra")), **ref}, turn, None
+                    )
+
+    for event in extensions:
+        builder.extension(
+            event.get("type"), event, integer(event.get("turn")), event.get("timestamp")
+        )
+
+    final_metrics = object_fields(atif.get("final_metrics"))
+    return builder.finish(final_metrics, object_fields(final_metrics.get("extra")))

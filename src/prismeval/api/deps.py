@@ -15,6 +15,8 @@ from prismeval.db.engine import probe_database
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.store import SchedulerStore
+from prismeval.storage.base import ArtifactStore
+from prismeval.tracer import TraceQueryService
 
 from .schemas.common import DependencyStatus, HealthResponse
 
@@ -40,6 +42,22 @@ def get_run_repository(session: Session) -> EvalRunRepository:
 
 DatasetRepo = Annotated[DatasetRepository, Depends(get_dataset_repository)]
 RunRepo = Annotated[EvalRunRepository, Depends(get_run_repository)]
+
+
+def get_artifact_store(request: Request) -> ArtifactStore:
+    return request.app.state.artifact_store
+
+
+ArtifactStoreDep = Annotated[ArtifactStore, Depends(get_artifact_store)]
+
+
+def get_trace_query_service(
+    session: Session, artifact_store: ArtifactStoreDep
+) -> TraceQueryService:
+    return TraceQueryService(session, artifact_store)
+
+
+TraceQuery = Annotated[TraceQueryService, Depends(get_trace_query_service)]
 
 
 async def _postgres_status(engine: AsyncEngine) -> DependencyStatus:

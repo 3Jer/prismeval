@@ -55,3 +55,7 @@ class FatalExecutionError(PrismEvalError):
 
 class RunnerNotFoundError(FatalExecutionError):
     pass
+
+
+class TraceParseError(PrismEvalError):
+    pass

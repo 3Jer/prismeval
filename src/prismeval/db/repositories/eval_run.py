@@ -119,6 +119,12 @@ class EvalRunRepository:
             raise NotFoundError(f"Run {run_id} not found")
         return run
 
+    async def get_trial(self, trial_id: UUID) -> Trial:
+        trial = await self._session.get(Trial, trial_id)
+        if trial is None:
+            raise NotFoundError(f"Trial {trial_id} not found")
+        return trial
+
     async def list_runs(
         self,
         dataset_id: UUID | None = None,

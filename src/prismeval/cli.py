@@ -20,6 +20,7 @@ from prismeval.scheduler.rate_limiter import RedisRateLimiter
 from prismeval.scheduler.store import SchedulerStore
 from prismeval.scheduler.worker import WorkerPool
 from prismeval.storage.local import LocalArtifactStore
+from prismeval.tracer import DefaultTraceIngestor
 
 
 def _positive_int(value: str) -> int:
@@ -43,11 +44,13 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
             registry.register("mock", MockRunner())
             registry.register("harbor", HarborRunner(settings=settings))
             registry.register("protocol", ProtocolRunner(settings=settings))
+            session_factory = create_session_factory(engine)
+            artifact_store = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
             worker = WorkerPool(
                 settings=settings,
-                store=SchedulerStore(create_session_factory(engine)),
+                store=SchedulerStore(session_factory),
                 runner_lookup=registry,
-                artifact_store=await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir),
+                artifact_store=artifact_store,
                 event_bus=RunEventBus(redis, settings.redis_key_prefix),
                 rate_limiter=RedisRateLimiter(
                     redis,
@@ -58,6 +61,7 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
                 grader_pipeline=NoopGraderPipeline(),
                 worker_id=worker_id,
                 enable_reaper=enable_reaper,
+                trace_ingestor=DefaultTraceIngestor(session_factory, artifact_store),
             )
             await worker.run_forever(stop)
     finally:
