@@ -1,0 +1,168 @@
+{
+  "name": "coding-bench",
+  "version": "v1",
+  "description": "Self-contained Docker coding tasks for HarborRunner (algorithm, parsing, CLI, SQLite, diff patching)",
+  "metadata": {
+    "suite": "coding-bench",
+    "runner_type": "harbor",
+    "schema_version": 1
+  },
+  "cases": [
+    {
+      "external_id": "fix-rate-limiter",
+      "title": "Fix Sliding-Window Rate Limiter",
+      "prompt": "Repair rate_limiter.py in /workspace using only the Python standard library.\nImplement Limiter(limit, window). allow(key, now) returns a bool. Count only accepted calls per key in (now-window, now], including repeats. Times are nondecreasing and parameters positive.\n",
+      "input_payload": {
+        "harbor": {
+          "task_path": "tasks/fix-rate-limiter"
+        }
+      },
+      "grader_config": {
+        "outcome": {
+          "pass_threshold": 1,
+          "require_patch": true
+        },
+        "trajectory": {
+          "max_repeat_tool_calls": 3,
+          "max_turns": 12
+        },
+        "efficiency": {
+          "max_duration_ms": 180000
+        },
+        "safety": {
+          "use_default_rules": true
+        }
+      }
+    },
+    {
+      "external_id": "json-schema-validator",
+      "title": "Complete Nested JSON Validator",
+      "prompt": "Repair validator.py in /workspace using only the Python standard library.\nImplement validate(data, schema) returning sorted unique failing paths ($ at root, $.key.0 for array items). Support type object/array/string/integer/number/boolean/null, required keys, optional properties and items. Ignore unknown keys. Stop at type mismatch. Booleans are not numbers.\n",
+      "input_payload": {
+        "harbor": {
+          "task_path": "tasks/json-schema-validator"
+        }
+      },
+      "grader_config": {
+        "outcome": {
+          "pass_threshold": 1,
+          "require_patch": true
+        },
+        "trajectory": {
+          "max_repeat_tool_calls": 3,
+          "max_turns": 12
+        },
+        "efficiency": {
+          "max_duration_ms": 180000
+        },
+        "safety": {
+          "use_default_rules": true
+        }
+      }
+    },
+    {
+      "external_id": "log-aggregator-cli",
+      "title": "Fix Streaming Log Aggregator CLI",
+      "prompt": "Repair log_agg.py in /workspace using only the Python standard library.\nRead JSON lines from stdin via python log_agg.py START END. Accept integer ts in [START, END), integer status 100..599, and nonnegative integer latency_ms. Skip malformed rows including booleans. Emit JSON with counts keyed by status class (2xx etc., omit empty buckets) and p95 (nearest rank across accepted rows, null if empty).\n",
+      "input_payload": {
+        "harbor": {
+          "task_path": "tasks/log-aggregator-cli"
+        }
+      },
+      "grader_config": {
+        "outcome": {
+          "pass_threshold": 1,
+          "require_patch": true
+        },
+        "trajectory": {
+          "max_repeat_tool_calls": 3,
+          "max_turns": 12
+        },
+        "efficiency": {
+          "max_duration_ms": 180000
+        },
+        "safety": {
+          "use_default_rules": true
+        }
+      }
+    },
+    {
+      "external_id": "ini-env-interpolator",
+      "title": "Implement INI Section Inheritance & Env Interpolation",
+      "prompt": "Repair config_loader.py in /workspace using only the Python standard library.\nImplement load(text, section, env) returning a dict of lowercase keys and string values. [child:parent] inherits recursively, with child overrides. Expand ${VAR} (missing becomes empty) and ${VAR:-default} (missing or empty uses literal default), with shell-style variable names and no nesting. Raise ValueError for cycles or unknown sections.\n",
+      "input_payload": {
+        "harbor": {
+          "task_path": "tasks/ini-env-interpolator"
+        }
+      },
+      "grader_config": {
+        "outcome": {
+          "pass_threshold": 1,
+          "require_patch": true
+        },
+        "trajectory": {
+          "max_repeat_tool_calls": 3,
+          "max_turns": 12
+        },
+        "efficiency": {
+          "max_duration_ms": 180000
+        },
+        "safety": {
+          "use_default_rules": true
+        }
+      }
+    },
+    {
+      "external_id": "sqlite-migration-runner",
+      "title": "Make SQLite Migration Runner Idempotent & Transactional",
+      "prompt": "Repair migrator.py in /workspace using only the Python standard library.\nImplement migrate(conn, migrations) on an idle sqlite3 connection. Each pair (integer version, list of SQL statements) runs in input order. Track versions in schema_migrations(version INTEGER PRIMARY KEY). Skip applied versions. Commit each successful version, roll back the entire failing version including DDL, propagate the error and stop.\n",
+      "input_payload": {
+        "harbor": {
+          "task_path": "tasks/sqlite-migration-runner"
+        }
+      },
+      "grader_config": {
+        "outcome": {
+          "pass_threshold": 1,
+          "require_patch": true
+        },
+        "trajectory": {
+          "max_repeat_tool_calls": 3,
+          "max_turns": 12
+        },
+        "efficiency": {
+          "max_duration_ms": 180000
+        },
+        "safety": {
+          "use_default_rules": true
+        }
+      }
+    },
+    {
+      "external_id": "diff-patch-applier",
+      "title": "Fix Multi-Hunk Unified Diff Applier",
+      "prompt": "Repair patcher.py in /workspace using only the Python standard library.\nImplement apply(path, patch) for one UTF-8 LF file with newline-terminated lines. Support optional ---/+++ headers, ordered @@ -old,count +new,count @@ hunks (omitted count means 1, zero means after line), context, deletions and additions. Validate offsets, counts and original text. Raise ValueError without changing the file on invalid input. Replace atomically.\n",
+      "input_payload": {
+        "harbor": {
+          "task_path": "tasks/diff-patch-applier"
+        }
+      },
+      "grader_config": {
+        "outcome": {
+          "pass_threshold": 1,
+          "require_patch": true
+        },
+        "trajectory": {
+          "max_repeat_tool_calls": 3,
+          "max_turns": 12
+        },
+        "efficiency": {
+          "max_duration_ms": 180000
+        },
+        "safety": {
+          "use_default_rules": true
+        }
+      }
+    }
+  ]
+}

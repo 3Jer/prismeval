@@ -1,0 +1,2 @@
+Repair config_loader.py in /workspace using only the Python standard library.
+Implement load(text, section, env) returning a dict of lowercase keys and string values. [child:parent] inherits recursively, with child overrides. Expand ${VAR} (missing becomes empty) and ${VAR:-default} (missing or empty uses literal default), with shell-style variable names and no nesting. Raise ValueError for cycles or unknown sections.

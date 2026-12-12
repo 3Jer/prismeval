@@ -35,3 +35,6 @@ Thumbs.db
 *.swp
 *.swo
 .codex/
+# Generated A/B reports
+docs/reports/*
+!docs/reports/.gitkeep

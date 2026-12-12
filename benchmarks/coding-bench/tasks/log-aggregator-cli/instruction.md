@@ -1,0 +1,2 @@
+Repair log_agg.py in /workspace using only the Python standard library.
+Read JSON lines from stdin via python log_agg.py START END. Accept integer ts in [START, END), integer status 100..599, and nonnegative integer latency_ms. Skip malformed rows including booleans. Emit JSON with counts keyed by status class (2xx etc., omit empty buckets) and p95 (nearest rank across accepted rows, null if empty).

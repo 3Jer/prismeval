@@ -1,0 +1,2 @@
+Repair patcher.py in /workspace using only the Python standard library.
+Implement apply(path, patch) for one UTF-8 LF file with newline-terminated lines. Support optional ---/+++ headers, ordered @@ -old,count +new,count @@ hunks (omitted count means 1, zero means after line), context, deletions and additions. Validate offsets, counts and original text. Raise ValueError without changing the file on invalid input. Replace atomically.

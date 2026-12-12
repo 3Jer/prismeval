@@ -19,12 +19,13 @@ from prismeval.analytics.metrics import validate_bootstrap_options
 from prismeval.analytics.render import render_diff_report, render_gate_result, render_run_summary
 from prismeval.analytics.schemas import GateConfig, PassMode
 from prismeval.analytics.service import AnalyticsService
+from prismeval.api.schemas.dataset import DatasetCreate, DatasetResponse
 from prismeval.api.schemas.eval_run import EvalRunCreate, EvalRunResponse
 from prismeval.config import Settings
 from prismeval.db.engine import create_engine, create_session_factory
 from prismeval.db.enums import RunnerType
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
-from prismeval.errors import ValidationError
+from prismeval.errors import ConflictError, NotFoundError, ValidationError
 from prismeval.grader.pipeline import DefaultGraderPipeline
 from prismeval.runner.harbor_runner import HarborRunner
 from prismeval.runner.mock_runner import MockRunner
@@ -105,6 +106,56 @@ async def _run_worker(settings: Settings, *, worker_id: str | None, enable_reape
         await engine.dispose()
         for signum in shutdown_signals:
             loop.remove_signal_handler(signum)
+
+
+def load_dataset_manifest(manifest_path: Path) -> DatasetCreate:
+    try:
+        body = DatasetCreate.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
+        seen = set()
+        for case in body.cases:
+            if case.external_id in seen:
+                raise ValidationError(f"Duplicate case external_id: {case.external_id!r}")
+            seen.add(case.external_id)
+            harbor = case.input_payload.get("harbor")
+            if not isinstance(harbor, dict):
+                continue
+            task = harbor.get("task")
+            section = task if isinstance(task, dict) else harbor
+            path = section.get("task_path")
+            if not isinstance(path, str) or not path or section.get("git_url"):
+                continue
+            resolved = (manifest_path.resolve().parent / path).resolve()
+            if not resolved.is_dir() or not (resolved / "task.toml").is_file():
+                raise ValidationError(
+                    f"Harbor task directory invalid for case {case.external_id!r}: {resolved}"
+                )
+            section["task_path"] = str(resolved)
+        return body
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValidationError(f"Invalid manifest {manifest_path}: {exc}") from exc
+
+
+async def _import_dataset(args: argparse.Namespace, session: AsyncSession) -> int:
+    body = await asyncio.to_thread(load_dataset_manifest, args.manifest_path)
+    repo = DatasetRepository(session)
+    try:
+        dataset = await repo.create_dataset(**body.model_dump())
+        created = True
+    except ConflictError as conflict:
+        if args.if_exists != "skip":
+            raise
+        try:
+            dataset = await repo.get_dataset_by_name_version(body.name, body.version)
+        except NotFoundError as exc:
+            raise conflict from exc
+        created = False
+    response = DatasetResponse.model_validate(dataset)
+    if args.format == "json":
+        print(json.dumps({"created": created, "dataset": response.model_dump(mode="json")}))
+    else:
+        print(f"status: {'created' if created else 'skipped'}\ndataset_id: {response.id}")
+        print(f"dataset: {response.name}:{response.version}\ncases: {response.case_count}")
+    return 0
 
 
 async def _resolve_dataset(session: AsyncSession, reference: str) -> UUID:
@@ -236,6 +287,9 @@ async def _run_analytics_command(args: argparse.Namespace, settings: Settings) -
     engine = create_engine(settings.database_url)
     try:
         sessions = create_session_factory(engine)
+        if args.command == "import-dataset":
+            async with sessions() as session:
+                return await _import_dataset(args, session)
         if args.command == "run":
             return await _run_command(args, settings, sessions)
 
@@ -279,6 +333,10 @@ def _add_concurrency_options(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="prismeval")
     commands = parser.add_subparsers(dest="command", required=True)
+    importer = commands.add_parser("import-dataset", help="Import a dataset manifest")
+    importer.add_argument("manifest_path", type=Path)
+    importer.add_argument("--if-exists", choices=("error", "skip"), default="error")
+    importer.add_argument("--format", choices=("table", "json"), default="table")
     worker = commands.add_parser("worker", help="Start a Trial worker pool")
     _add_concurrency_options(worker)
     worker.add_argument("--worker-id")

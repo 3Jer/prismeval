@@ -1,0 +1,2 @@
+Repair migrator.py in /workspace using only the Python standard library.
+Implement migrate(conn, migrations) on an idle sqlite3 connection. Each pair (integer version, list of SQL statements) runs in input order. Track versions in schema_migrations(version INTEGER PRIMARY KEY). Skip applied versions. Commit each successful version, roll back the entire failing version including DDL, propagate the error and stop.
