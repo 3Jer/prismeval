@@ -8,7 +8,7 @@ import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
-from sqlalchemy import text
+from sqlalchemy import delete
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -16,6 +16,7 @@ from alembic import command
 from prismeval.api.app import create_app
 from prismeval.config import Settings
 from prismeval.db.engine import create_engine
+from prismeval.db.models import Case, Dataset, EvalRun, GradeResult, TraceSpan, Trial
 
 
 @pytest.fixture(scope="session")
@@ -23,12 +24,13 @@ def _test_settings() -> Settings:
     settings = Settings()
     test_url = make_url(settings.test_database_url)
     dev_database = make_url(settings.database_url).database
-    if not test_url.database or test_url.database in {
-        dev_database,
+    if not test_url.database or test_url.database.casefold() in {
+        (dev_database or "").casefold(),
         "prismeval",
-        "postgres",
-        "template0",
-        "template1",
+        "mysql",
+        "information_schema",
+        "performance_schema",
+        "sys",
     }:
         pytest.fail("PRISMEVAL_TEST_DATABASE_URL must point to a separate test database")
 
@@ -51,12 +53,8 @@ async def engine(integration_settings: Settings) -> AsyncIterator[AsyncEngine]:
     finally:
         try:
             async with database.begin() as connection:
-                await connection.execute(
-                    text(
-                        "TRUNCATE grade_results, trace_spans, trials, eval_runs, cases, datasets "
-                        "RESTART IDENTITY CASCADE"
-                    )
-                )
+                for model in (GradeResult, TraceSpan, Trial, EvalRun, Case, Dataset):
+                    await connection.execute(delete(model))
         finally:
             await database.dispose()
 

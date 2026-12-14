@@ -1,20 +1,26 @@
 services:
-  postgres:
-    image: postgres:16-alpine
+  mysql:
+    image: mysql:8.4
+    command:
+      - --default-time-zone=+00:00
+      - --transaction-isolation=READ-COMMITTED
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_as_cs
     environment:
-      POSTGRES_USER: prismeval
-      POSTGRES_PASSWORD: prismeval
-      POSTGRES_DB: prismeval
+      MYSQL_ROOT_PASSWORD: prismeval_root
+      MYSQL_USER: prismeval
+      MYSQL_PASSWORD: prismeval
+      MYSQL_DATABASE: prismeval
     ports:
-      - "${PRISMEVAL_PG_PORT:-5432}:5432"
+      - "${PRISMEVAL_MYSQL_PORT:-3306}:3306"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - mysqldata:/var/lib/mysql
       - ./scripts/init-test-db.sql:/docker-entrypoint-initdb.d/01-create-test-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U prismeval -d prismeval"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "prismeval", "-pprismeval"]
       interval: 5s
       timeout: 3s
-      retries: 10
+      retries: 15
 
   redis:
     image: redis:7-alpine
@@ -27,4 +33,4 @@ services:
       retries: 10
 
 volumes:
-  pgdata:
+  mysqldata:

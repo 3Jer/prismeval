@@ -7,25 +7,23 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
-    DateTime,
+    Double,
     Enum,
-    Float,
     ForeignKey,
     Index,
     Numeric,
     String,
-    Text,
     UniqueConstraint,
-    func,
+    Uuid,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, query_expression
 
 from .base import Base
 from .enums import EvalRunStatus, GradeDimension, RunnerType, SpanStatus, SpanType, TrialStatus
+from .types import LongText, UTCDateTime
 
 
 def _utc_now() -> datetime:
@@ -44,18 +42,26 @@ def _enum_type[E: StrEnum](enum: type[E], name: str) -> Enum:
 
 
 type JsonObject = dict[str, Any]
-PrimaryKey = Annotated[UUID, mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)]
-Timestamp = Annotated[datetime, mapped_column(DateTime(timezone=True))]
+PrimaryKey = Annotated[
+    UUID, mapped_column(Uuid(as_uuid=True, native_uuid=False), primary_key=True, default=uuid4)
+]
+Timestamp = Annotated[datetime, mapped_column(UTCDateTime())]
 CreatedTimestamp = Annotated[
-    datetime, mapped_column(DateTime(timezone=True), default=_utc_now, server_default=func.now())
+    datetime,
+    mapped_column(UTCDateTime(), default=_utc_now, server_default=text("CURRENT_TIMESTAMP(6)")),
 ]
 UpdatedTimestamp = Annotated[
     datetime,
     mapped_column(
-        DateTime(timezone=True), default=_utc_now, server_default=func.now(), onupdate=_utc_now
+        UTCDateTime(),
+        default=_utc_now,
+        server_default=text("CURRENT_TIMESTAMP(6)"),
+        onupdate=_utc_now,
     ),
 ]
-JsonDict = Annotated[JsonObject, mapped_column(JSONB, default=dict, server_default=text("'{}'"))]
+JsonDict = Annotated[
+    JsonObject, mapped_column(JSON, default=dict, server_default=text("(JSON_OBJECT())"))
+]
 ZeroInt = Annotated[int, mapped_column(default=0, server_default=text("0"))]
 Cost = Annotated[
     Decimal, mapped_column(Numeric(12, 6), default=Decimal(0), server_default=text("0"))
@@ -69,7 +75,7 @@ class Dataset(Base):
     id: Mapped[PrimaryKey]
     name: Mapped[str] = mapped_column(String(128))
     version: Mapped[str] = mapped_column(String(64))
-    description: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(LongText)
     metadata_: Mapped[JsonDict] = mapped_column("metadata")
     created_at: Mapped[CreatedTimestamp]
     updated_at: Mapped[UpdatedTimestamp]
@@ -86,10 +92,12 @@ class Case(Base):
     )
     external_id: Mapped[str] = mapped_column(String(128))
     title: Mapped[str] = mapped_column(String(256))
-    prompt: Mapped[str] = mapped_column(Text)
+    prompt: Mapped[str] = mapped_column(LongText)
     input_payload: Mapped[JsonDict]
     grader_config: Mapped[JsonDict]
-    tags: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'"))
+    tags: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default=text("(JSON_ARRAY())")
+    )
     created_at: Mapped[CreatedTimestamp]
     updated_at: Mapped[UpdatedTimestamp]
 
@@ -109,7 +117,7 @@ class EvalRun(Base):
         ForeignKey("datasets.id", ondelete="RESTRICT"), index=True
     )
     status: Mapped[EvalRunStatus] = mapped_column(
-        _enum_type(EvalRunStatus, "status"),
+        _enum_type(EvalRunStatus, "eval_run_status"),
         default=EvalRunStatus.PENDING,
         server_default=EvalRunStatus.PENDING.value,
         index=True,
@@ -136,15 +144,8 @@ class Trial(Base):
         CheckConstraint("sample_index >= 0", name="sample_index_nonnegative"),
         CheckConstraint("attempt >= 0", name="attempt_nonnegative"),
         CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
-        Index(
-            "ix_trials_claim", "status", "created_at", postgresql_where=text("status = 'pending'")
-        ),
-        Index(
-            "ix_trials_lease_reaper",
-            "status",
-            "lease_expires_at",
-            postgresql_where=text("status IN ('running', 'grading')"),
-        ),
+        Index("ix_trials_claim", "status", "created_at"),
+        Index("ix_trials_lease_reaper", "status", "lease_expires_at"),
     )
 
     id: Mapped[PrimaryKey]
@@ -152,7 +153,7 @@ class Trial(Base):
     case_id: Mapped[UUID] = mapped_column(ForeignKey("cases.id", ondelete="RESTRICT"), index=True)
     sample_index: Mapped[int]
     status: Mapped[TrialStatus] = mapped_column(
-        _enum_type(TrialStatus, "status"),
+        _enum_type(TrialStatus, "trial_status"),
         default=TrialStatus.PENDING,
         server_default=TrialStatus.PENDING.value,
     )
@@ -164,7 +165,7 @@ class Trial(Base):
     artifact_prefix: Mapped[str] = mapped_column(String(512))
     exit_code: Mapped[int | None]
     error_type: Mapped[str | None] = mapped_column(String(128))
-    error_message: Mapped[str | None] = mapped_column(Text)
+    error_message: Mapped[str | None] = mapped_column(LongText)
     duration_ms: Mapped[int | None]
     input_tokens: Mapped[ZeroInt]
     output_tokens: Mapped[ZeroInt]
@@ -192,7 +193,7 @@ class TraceSpan(Base):
     span_type: Mapped[SpanType] = mapped_column(_enum_type(SpanType, "span_type"))
     name: Mapped[str] = mapped_column(String(256))
     status: Mapped[SpanStatus] = mapped_column(
-        _enum_type(SpanStatus, "status"),
+        _enum_type(SpanStatus, "span_status"),
         default=SpanStatus.UNSET,
         server_default=SpanStatus.UNSET.value,
     )
@@ -221,10 +222,10 @@ class GradeResult(Base):
     id: Mapped[PrimaryKey]
     trial_id: Mapped[UUID] = mapped_column(ForeignKey("trials.id", ondelete="CASCADE"), index=True)
     grader_name: Mapped[str] = mapped_column(String(128))
-    dimension: Mapped[GradeDimension] = mapped_column(_enum_type(GradeDimension, "dimension"))
+    dimension: Mapped[GradeDimension] = mapped_column(_enum_type(GradeDimension, "grade_dimension"))
     passed: Mapped[bool]
-    score: Mapped[float] = mapped_column(Float)
+    score: Mapped[float] = mapped_column(Double)
     failure_tag: Mapped[str | None] = mapped_column(String(64))
-    reason: Mapped[str | None] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(LongText)
     details: Mapped[JsonDict]
     created_at: Mapped[CreatedTimestamp]

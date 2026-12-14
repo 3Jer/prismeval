@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
+from itertools import batched
 from uuid import UUID
 
 from sqlalchemy import func, select, update
@@ -12,6 +13,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from prismeval.db.enums import EvalRunStatus, RunnerType, TrialStatus
 from prismeval.db.models import Case, EvalRun, JsonObject, Trial
+from prismeval.db.types import db_clock_now, db_now, db_now_plus_seconds
 from prismeval.errors import (
     ConflictError,
     InvalidStateTransitionError,
@@ -120,64 +122,84 @@ class SchedulerStore:
         *,
         runner_types: Sequence[RunnerType] | None = None,
     ) -> ClaimedTrial | None:
-        statement = (
-            select(Trial, EvalRun, Case)
-            .join(EvalRun, EvalRun.id == Trial.run_id)
-            .join(Case, Case.id == Trial.case_id)
-            .where(
-                Trial.status == TrialStatus.PENDING,
-                Trial.attempt < Trial.max_attempts,
-                EvalRun.status.in_((EvalRunStatus.PENDING, EvalRunStatus.RUNNING)),
-            )
-            .order_by(Trial.created_at, Trial.id)
-            .limit(1)
-            .with_for_update(of=Trial, skip_locked=True)
+        eligible = select(EvalRun.id).where(
+            EvalRun.status.in_((EvalRunStatus.PENDING, EvalRunStatus.RUNNING))
         )
         if runner_types is not None:
-            statement = statement.where(EvalRun.runner_type.in_(runner_types))
+            eligible = eligible.where(EvalRun.runner_type.in_(runner_types))
         if self._run_id is not None:
-            statement = statement.where(Trial.run_id == self._run_id)
+            eligible = eligible.where(EvalRun.id == self._run_id)
 
         async with self._sessions.begin() as session:
-            row = (await session.execute(statement)).one_or_none()
-            if row is None:
+            # A locking join would also lock the parent Run and Case in InnoDB.
+            eligible_run_ids = list(await session.scalars(eligible))
+            if not eligible_run_ids:
                 return None
-            trial, run, case = row
+            trial = await session.scalar(
+                select(Trial)
+                .where(
+                    Trial.status == TrialStatus.PENDING,
+                    Trial.attempt < Trial.max_attempts,
+                    Trial.run_id.in_(eligible_run_ids),
+                )
+                .order_by(Trial.created_at, Trial.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            if trial is None:
+                return None
             validate_trial_transition(
                 trial.status,
                 TrialStatus.RUNNING,
                 attempt=trial.attempt,
                 max_attempts=trial.max_attempts,
             )
-            started = await session.scalar(
-                update(EvalRun)
-                .where(EvalRun.id == run.id, EvalRun.status == EvalRunStatus.PENDING)
-                .values(
-                    status=EvalRunStatus.RUNNING,
-                    started_at=func.coalesce(EvalRun.started_at, func.now()),
-                    updated_at=func.now(),
+            run = await session.get(EvalRun, trial.run_id)
+            case = await session.get(Case, trial.case_id)
+            if run is None or case is None or run.status == EvalRunStatus.CANCELLED:
+                return None
+
+            run_started_transition = False
+            if run.status == EvalRunStatus.PENDING:
+                result = await session.execute(
+                    update(EvalRun)
+                    .where(EvalRun.id == run.id, EvalRun.status == EvalRunStatus.PENDING)
+                    .values(
+                        status=EvalRunStatus.RUNNING,
+                        started_at=func.coalesce(EvalRun.started_at, db_now()),
+                        updated_at=db_now(),
+                    )
                 )
-                .returning(EvalRun.id)
-            )
-            expires = await session.scalar(
+                run_started_transition = result.rowcount > 0
+                if not run_started_transition:
+                    current_status = await session.scalar(
+                        select(EvalRun.status).where(EvalRun.id == run.id)
+                    )
+                    if current_status == EvalRunStatus.CANCELLED:
+                        return None
+
+            await session.execute(
                 update(Trial)
                 .where(Trial.id == trial.id)
                 .values(
                     status=TrialStatus.RUNNING,
                     attempt=Trial.attempt + 1,
                     lease_owner=worker_id,
-                    lease_expires_at=func.statement_timestamp() + timedelta(seconds=lease_seconds),
-                    last_heartbeat_at=func.now(),
-                    started_at=func.now(),
-                    updated_at=func.now(),
+                    lease_expires_at=db_now_plus_seconds(lease_seconds),
+                    last_heartbeat_at=db_now(),
+                    started_at=db_now(),
+                    updated_at=db_now(),
                     finished_at=None,
                     error_type=None,
                     error_message=None,
                     **asdict(TrialMetrics()),
                 )
-                .returning(Trial.lease_expires_at)
             )
-            assert expires is not None
+            expires, new_attempt = (
+                await session.execute(
+                    select(Trial.lease_expires_at, Trial.attempt).where(Trial.id == trial.id)
+                )
+            ).one()
             return ClaimedTrial(
                 trial_id=trial.id,
                 run_id=run.id,
@@ -188,7 +210,7 @@ class SchedulerStore:
                 case_input_payload=case.input_payload,
                 case_grader_config=case.grader_config,
                 sample_index=trial.sample_index,
-                attempt=trial.attempt,
+                attempt=new_attempt,
                 max_attempts=trial.max_attempts,
                 lease_owner=worker_id,
                 lease_expires_at=expires,
@@ -198,7 +220,7 @@ class SchedulerStore:
                 agent_version=run.agent_version,
                 agent_config=run.agent_config,
                 timeout_seconds=run.timeout_seconds,
-                run_started_transition=started is not None,
+                run_started_transition=run_started_transition,
             )
 
     async def heartbeat(
@@ -217,22 +239,22 @@ class SchedulerStore:
             locked = await session.scalar(select(Trial.id).where(*fence).with_for_update())
             if locked is None:
                 raise _lease_lost(trial_id, worker_id, attempt)
-            row = (
-                await session.execute(
-                    update(Trial)
-                    .where(*fence)
-                    .values(
-                        lease_expires_at=func.statement_timestamp()
-                        + timedelta(seconds=lease_seconds),
-                        last_heartbeat_at=func.statement_timestamp(),
-                        updated_at=func.statement_timestamp(),
-                    )
-                    .returning(Trial.lease_expires_at, Trial.run_id)
+            result = await session.execute(
+                update(Trial)
+                .where(*fence)
+                .values(
+                    lease_expires_at=db_now_plus_seconds(lease_seconds),
+                    last_heartbeat_at=db_clock_now(),
+                    updated_at=db_clock_now(),
                 )
-            ).one_or_none()
-            if row is None:
+            )
+            if result.rowcount != 1:
                 raise _lease_lost(trial_id, worker_id, attempt)
-            expires, run_id = row
+            expires, run_id = (
+                await session.execute(
+                    select(Trial.lease_expires_at, Trial.run_id).where(Trial.id == trial_id)
+                )
+            ).one()
             run_status = await session.scalar(select(EvalRun.status).where(EvalRun.id == run_id))
             return HeartbeatResult(expires, run_status == EvalRunStatus.CANCELLED)
 
@@ -276,17 +298,19 @@ class SchedulerStore:
             values = _transition_values(to_status, error_type, error_message)
             if to_status == TrialStatus.GRADING and lease_seconds is not None:
                 values.update(
-                    lease_expires_at=func.statement_timestamp() + timedelta(seconds=lease_seconds),
-                    last_heartbeat_at=func.statement_timestamp(),
-                    updated_at=func.statement_timestamp(),
+                    lease_expires_at=db_now_plus_seconds(lease_seconds),
+                    last_heartbeat_at=db_clock_now(),
+                    updated_at=db_clock_now(),
                 )
             if metrics is not None:
                 values.update(asdict(metrics))
-            trial = await session.scalar(
-                update(Trial).where(*fence).values(**values).returning(Trial)
-            )
-            if trial is None:
+            result = await session.execute(update(Trial).where(*fence).values(**values))
+            if result.rowcount != 1:
                 raise _lease_lost(trial_id, worker_id, attempt)
+            trial = await session.scalar(
+                select(Trial).where(Trial.id == trial_id).execution_options(populate_existing=True)
+            )
+            assert trial is not None
             if to_status == TrialStatus.GRADING:
                 run = await self._get_run(session, trial.run_id)
             counts = await self._counts(session, trial.run_id)
@@ -307,7 +331,7 @@ class SchedulerStore:
                     select(Trial)
                     .where(
                         Trial.status.in_(ACTIVE_TRIAL_STATUSES),
-                        Trial.lease_expires_at < func.now(),
+                        Trial.lease_expires_at < db_now(),
                         *run_filter,
                     )
                     .order_by(Trial.lease_expires_at, Trial.id)
@@ -317,20 +341,23 @@ class SchedulerStore:
             )
             if len(trials) < limit:
                 # A claim can roll back after cancel_run skipped its locked PENDING row.
-                trials.extend(
-                    await session.scalars(
-                        select(Trial)
-                        .join(EvalRun, EvalRun.id == Trial.run_id)
-                        .where(
-                            Trial.status == TrialStatus.PENDING,
-                            EvalRun.status == EvalRunStatus.CANCELLED,
-                            *run_filter,
+                cancelled = select(EvalRun.id).where(EvalRun.status == EvalRunStatus.CANCELLED)
+                if self._run_id is not None:
+                    cancelled = cancelled.where(EvalRun.id == self._run_id)
+                cancelled_run_ids = list(await session.scalars(cancelled))
+                if cancelled_run_ids:
+                    trials.extend(
+                        await session.scalars(
+                            select(Trial)
+                            .where(
+                                Trial.status == TrialStatus.PENDING,
+                                Trial.run_id.in_(cancelled_run_ids),
+                            )
+                            .order_by(Trial.created_at, Trial.id)
+                            .limit(limit - len(trials))
+                            .with_for_update(skip_locked=True)
                         )
-                        .order_by(Trial.created_at, Trial.id)
-                        .limit(limit - len(trials))
-                        .with_for_update(of=Trial, skip_locked=True)
                     )
-                )
             if not trials:
                 return []
 
@@ -404,24 +431,24 @@ class SchedulerStore:
             await self._set_run_status(session, run, EvalRunStatus.CANCELLED)
 
             validate_trial_transition(TrialStatus.PENDING, TrialStatus.CANCELLED)
-            pending_ids = (
-                select(Trial.id)
-                .where(Trial.run_id == run_id, Trial.status == TrialStatus.PENDING)
-                .with_for_update(skip_locked=True)
-                .cte("pending_to_cancel")
-            )
-            cancelled_count = await session.scalar(
-                select(func.count()).select_from(
-                    update(Trial)
-                    .where(Trial.id.in_(select(pending_ids.c.id)))
-                    .values(**_transition_values(TrialStatus.CANCELLED, "RunCancelled", None))
-                    .returning(Trial.id)
-                    .cte("cancelled")
+            pending_ids = list(
+                await session.scalars(
+                    select(Trial.id)
+                    .where(Trial.run_id == run_id, Trial.status == TrialStatus.PENDING)
+                    .with_for_update(skip_locked=True)
                 )
             )
+            cancelled_count = 0
+            for batch in batched(pending_ids, 1000):
+                result = await session.execute(
+                    update(Trial)
+                    .where(Trial.id.in_(batch))
+                    .values(**_transition_values(TrialStatus.CANCELLED, "RunCancelled", None))
+                )
+                cancelled_count += result.rowcount
             progress = _progress(run, await self._counts(session, run_id))
             session.expunge(run)
-            return run, cancelled_count or 0, progress
+            return run, cancelled_count, progress
 
     async def get_run_progress(self, run_id: UUID) -> RunProgress:
         async with self._sessions() as session:
@@ -454,9 +481,9 @@ class SchedulerStore:
 
     @staticmethod
     async def _set_run_status(session: AsyncSession, run: EvalRun, status: EvalRunStatus) -> None:
-        values = {"status": status, "updated_at": func.now()}
+        values = {"status": status, "updated_at": db_now()}
         if is_run_terminal(status):
-            values["completed_at"] = func.now()
+            values["completed_at"] = db_now()
         await session.execute(update(EvalRun).where(EvalRun.id == run.id).values(**values))
         await session.refresh(run)
 
@@ -480,9 +507,9 @@ def _fence(
         Trial.status == status,
         Trial.lease_owner == worker_id,
         Trial.attempt == attempt,
-        Trial.lease_expires_at > func.now(),
-        # now() is fixed at transaction start, which can precede a wait for a row lock.
-        Trial.lease_expires_at > func.clock_timestamp(),
+        Trial.lease_expires_at > db_now(),
+        # NOW(6) is fixed at statement start, which can precede a wait for a row lock.
+        Trial.lease_expires_at > db_clock_now(),
     )
 
 
@@ -495,7 +522,7 @@ def _transition_values(
 ) -> JsonObject:
     values = dict(
         status=status,
-        updated_at=func.now(),
+        updated_at=db_now(),
         error_type=error_type,
         error_message=error_message,
     )
@@ -504,7 +531,7 @@ def _transition_values(
     if status == TrialStatus.PENDING:
         values["last_heartbeat_at"] = None
     elif is_trial_terminal(status):
-        values["finished_at"] = func.now()
+        values["finished_at"] = db_now()
     return values
 
 

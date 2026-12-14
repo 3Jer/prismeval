@@ -32,7 +32,7 @@ export function Layout() {
   const label = health === null ? "Checking backend"
     : health === "offline" ? "Backend offline"
       : healthy ? "Backend healthy" : "Backend degraded";
-  const details = health && health !== "offline" ? `PostgreSQL: ${health.postgres} · Redis: ${health.redis}` : label;
+  const details = health && health !== "offline" ? `MySQL: ${health.database} · Redis: ${health.redis}` : label;
   const navClass = (active: boolean) => `inline-flex items-center gap-2 border-b-2 px-2.5 py-4 font-medium sm:px-4 ${
     active ? "border-emerald-400 text-white" : "border-transparent text-stone-300 hover:text-white"
   }`;

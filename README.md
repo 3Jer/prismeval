@@ -14,6 +14,8 @@ uv run python scripts/seed_demo.py
 uv run uvicorn prismeval.api.app:create_app --factory --port 8000
 ```
 
+Compose 默认使用 MySQL 8.4 InnoDB（3306）和 Redis（6379）。已有 `.env` 的用户请按 [.env.example](.env.example) 更新两个数据库 URL。首次启动会创建独立的 MySQL 数据卷和测试库，旧库中的数据不会自动导入。数据库连接使用 `READ COMMITTED`、UTC 和区分大小写的 `utf8mb4_0900_as_cs`。`GET /health` 返回 `status`、`database`、`redis` 三个字段。
+
 另开终端启动看板。
 
 ```bash
@@ -30,10 +32,10 @@ L5  Grader                             结果、轨迹、安全、效率与失�
 L4  Tracer                             ATIF / JSONL → OTel GenAI Span 树
 L3  Runner                             Harbor Docker / Protocol / Mock
 L2  Scheduler                          Worker Pool、租约、限流、SSE 事件
-L1  PostgreSQL + ArtifactStore          状态、指标、索引与冷数据
+L1  MySQL 8.4 (InnoDB) + ArtifactStore   状态、指标、索引与冷数据
 ```
 
-- 一个 Run 将 M 道题按每题 k 次采样展开为 M×k 个 Trial。Worker 用 PostgreSQL `SKIP LOCKED` 并发抢占。写入时校验租约、持有者和 attempt，防止旧 Worker 覆盖重派结果。Reaper 回收过期任务，成功的 Trial 保持终态。
+- 一个 Run 将 M 道题按每题 k 次采样展开为 M×k 个 Trial。Worker 用 MySQL 8.4 (InnoDB) `SKIP LOCKED` 并发抢占。写入时校验租约、持有者和 attempt，防止旧 Worker 覆盖重派结果。Reaper 回收过期任务，成功的 Trial 保持终态。
 - Redis Lua 对共享配额执行 RPM/TPM 原子限流。Pub/Sub 推送进度，CLI 可通过数据库快照补齐遗漏事件。
 - Harbor 0.28.0 支持单机 Job 并发与续跑。这里由 PrismEval 调度单个 Trial，Harbor 管理容器与 verifier。Agent 结束后采集 Git diff，回收 ATIF 与 reward。大段 Prompt、工具输出和补丁经 ArtifactStore 保存，看板按需读取证据。
 - 详见[架构](ARCHITECTURE.md)和[Harbor 源码核实记录](docs/harbor-audit.md)。
@@ -93,7 +95,7 @@ uv run python scripts/run_ab_experiment.py --mode real --suite coding-bench \
 
 ## 验证
 
-[CI](.github/workflows/ci.yml) 在 PR 与主分支推送时执行后端单测、真实 PG/Redis 集成测试、前端检查和双向自举门禁。测试夹具会清空独立测试库，请让 `PRISMEVAL_TEST_DATABASE_URL` 指向专用的 `prismeval_test`。Compose 在首次创建数据卷时初始化该库。
+[CI](.github/workflows/ci.yml) 在 PR 与主分支推送时执行后端单测、真实 MySQL/Redis 集成测试、前端检查和双向自举门禁。测试夹具会清空独立测试库，请让 `PRISMEVAL_TEST_DATABASE_URL` 指向专用的 `prismeval_test`。Compose 在首次创建数据卷时执行 [初始化脚本](scripts/init-test-db.sql)，授予锁等待测试所需的 `performance_schema` 标识列读取权限。
 
 ```bash
 uv run ruff check . && uv run ruff format --check .

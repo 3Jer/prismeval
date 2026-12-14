@@ -22,7 +22,7 @@ export type PassMode = "overall" | "outcome";
 
 export interface HealthResponse {
   status: "ok" | "degraded";
-  postgres: "ok" | "error";
+  database: "ok" | "error";
   redis: "ok" | "error";
 }
 

@@ -11,9 +11,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PRISMEVAL_", env_file=".env", extra="ignore")
 
-    database_url: str = "postgresql+asyncpg://prismeval:prismeval@localhost:5432/prismeval"
+    database_url: str = (
+        "mysql+aiomysql://prismeval:prismeval@localhost:3306/prismeval?charset=utf8mb4"
+    )
     test_database_url: str = (
-        "postgresql+asyncpg://prismeval:prismeval@localhost:5432/prismeval_test"
+        "mysql+aiomysql://prismeval:prismeval@localhost:3306/prismeval_test?charset=utf8mb4"
     )
     redis_url: str = "redis://localhost:6379/0"
     artifact_backend: Literal["local"] = "local"

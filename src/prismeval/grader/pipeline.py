@@ -5,12 +5,13 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from prismeval.config import Settings
 from prismeval.db.enums import GradeDimension, TrialStatus
 from prismeval.db.models import Case, EvalRun, Trial
+from prismeval.db.types import db_clock_now
 from prismeval.errors import ConflictError, LeaseLostError, NotFoundError, ValidationError
 from prismeval.storage.base import ArtifactStore
 from prismeval.tracer import TraceQueryService
@@ -123,7 +124,7 @@ class DefaultGraderPipeline:
     ) -> GradeContext:
         async with self._session_factory() as session:
             result = await session.execute(
-                select(Trial, Case, EvalRun.runner_type, func.clock_timestamp())
+                select(Trial, Case, EvalRun.runner_type, db_clock_now())
                 .join(Case, Case.id == Trial.case_id)
                 .join(EvalRun, EvalRun.id == Trial.run_id)
                 .where(Trial.id == trial_id)

@@ -1,44 +1,81 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete, func, insert, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, insert, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from prismeval.db.enums import GradeDimension, SpanType
+from prismeval.db.engine import create_session_factory, mysql_error_code
+from prismeval.db.enums import GradeDimension, RunnerType, SpanType
 from prismeval.db.models import Case, Dataset, EvalRun, GradeResult, TraceSpan, Trial
+from prismeval.db.repositories import DatasetRepository, EvalRunRepository
+from prismeval.errors import ValidationError
 
 pytestmark = pytest.mark.integration
 
 
-async def test_migration_creates_tables_and_partial_indexes(engine: AsyncEngine) -> None:
+async def test_mysql_session_and_schema(engine: AsyncEngine) -> None:
     async with engine.connect() as connection:
-        tables = set(
-            await connection.scalars(
-                text("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+        assert (
+            await connection.scalar(text("SELECT @@SESSION.transaction_isolation"))
+            == "READ-COMMITTED"
+        )
+        assert await connection.scalar(text("SELECT @@SESSION.time_zone")) == "+00:00"
+        assert (
+            await connection.scalar(text("SELECT @@SESSION.collation_connection"))
+            == "utf8mb4_0900_as_cs"
+        )
+        tables = await connection.execute(
+            text(
+                "SELECT table_name, engine, table_collation FROM information_schema.tables "
+                "WHERE table_schema = DATABASE()"
             )
         )
-        assert {
-            "alembic_version",
-            "datasets",
-            "cases",
-            "eval_runs",
-            "trials",
-            "trace_spans",
-            "grade_results",
-        } <= tables
-        index_rows = await connection.execute(
-            text("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'trials'")
+        assert {name: (engine, collation) for name, engine, collation in tables} == {
+            name: ("InnoDB", "utf8mb4_0900_as_cs")
+            for name in (
+                "alembic_version",
+                "datasets",
+                "cases",
+                "eval_runs",
+                "trials",
+                "trace_spans",
+                "grade_results",
+            )
+        }
+        indexes = await connection.execute(
+            text(
+                "SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) "
+                "FROM information_schema.statistics WHERE table_schema = DATABASE() "
+                "AND table_name = 'trials' GROUP BY index_name"
+            )
         )
-        indexes = {name: definition for name, definition in index_rows}
-        assert "(status, created_at) WHERE" in indexes["ix_trials_claim"]
-        assert "'pending'" in indexes["ix_trials_claim"]
-        assert "(status, lease_expires_at) WHERE" in indexes["ix_trials_lease_reaper"]
-        assert "'running'" in indexes["ix_trials_lease_reaper"]
-        assert "'grading'" in indexes["ix_trials_lease_reaper"]
+        columns = dict(indexes.all())
+        assert columns["ix_trials_claim"] == "status,created_at"
+        assert columns["ix_trials_lease_reaper"] == "status,lease_expires_at"
+
+
+async def test_case_ids_are_case_sensitive_and_prompts_allow_long_text(client: AsyncClient) -> None:
+    prompt = "数据" * 12000
+    response = await client.post(
+        "/api/v1/datasets",
+        json={
+            "name": "case-sensitive",
+            "version": "v1",
+            "cases": [
+                {"external_id": name, "title": name, "prompt": prompt}
+                for name in ("CaseA", "casea")
+            ],
+        },
+    )
+    assert response.status_code == 201
+    cases = (await client.get(f"/api/v1/datasets/{response.json()['id']}/cases")).json()["items"]
+    assert {case["external_id"] for case in cases} == {"CaseA", "casea"}
+    assert all(case["prompt"] == prompt for case in cases)
 
 
 async def test_trace_and_grade_constraints_and_cascades(
@@ -69,7 +106,17 @@ async def test_trace_and_grade_constraints_and_cascades(
             await connection.execute(select(Trial.id, Trial.run_id, Trial.case_id))
         ).one()
         dataset_id = await connection.scalar(select(Dataset.id))
+        # Use fixed microseconds so a rounded timestamp cannot pass by chance.
+        created_at = datetime(2026, 1, 1, 0, 0, 0, 654321)
+        await connection.execute(
+            update(Trial).where(Trial.id == trial_id).values(created_at=created_at)
+        )
+        stored_creation = await connection.scalar(select(Trial.created_at))
+        assert stored_creation.tzinfo is UTC
+        assert stored_creation == created_at.replace(tzinfo=UTC)
+        started_at = datetime(2026, 1, 1, 8, 0, 0, 123456, tzinfo=timezone(timedelta(hours=8)))
         span = {
+            "started_at": started_at,
             "trial_id": trial_id,
             "trace_id": "a" * 32,
             "span_id": "b" * 16,
@@ -82,25 +129,28 @@ async def test_trace_and_grade_constraints_and_cascades(
             "grader_name": "example",
             "dimension": GradeDimension.OUTCOME,
             "passed": True,
-            "score": 1.0,
+            "score": 0.8,
         }
         await connection.execute(insert(TraceSpan), [span])
         await connection.execute(insert(GradeResult), [grade])
         assert await connection.scalar(select(TraceSpan.payload_ref)) == span["payload_ref"]
-        assert await connection.scalar(select(GradeResult.score)) == 1.0
+        assert await connection.scalar(select(GradeResult.score)) == 0.8
+        stored = await connection.scalar(select(TraceSpan.started_at))
+        assert stored.tzinfo is UTC and stored == started_at.astimezone(UTC)
 
-    for statement in (
-        insert(TraceSpan).values(**span),
-        insert(GradeResult).values(**grade),
-        insert(TraceSpan).values(**{**span, "span_type": "invalid", "span_id": "c" * 16}),
-        insert(TraceSpan).values(**{**span, "trial_id": uuid4()}),
-        insert(GradeResult).values(**{**grade, "grader_name": "bad", "score": 1.1}),
-        delete(Case).where(Case.id == case_id),
-        delete(Dataset).where(Dataset.id == dataset_id),
+    for statement, errno in (
+        (insert(TraceSpan).values(**span), 1062),
+        (insert(GradeResult).values(**grade), 1062),
+        (insert(TraceSpan).values(**{**span, "span_type": "invalid", "span_id": "c" * 16}), 3819),
+        (insert(TraceSpan).values(**{**span, "trial_id": uuid4()}), 1452),
+        (insert(GradeResult).values(**{**grade, "grader_name": "bad", "score": 1.1}), 3819),
+        (delete(Case).where(Case.id == case_id), 1451),
+        (delete(Dataset).where(Dataset.id == dataset_id), 1451),
     ):
-        with pytest.raises(IntegrityError):
+        with pytest.raises(DBAPIError) as failure:
             async with engine.begin() as connection:
                 await connection.execute(statement)
+        assert mysql_error_code(failure.value) == errno
 
     async with engine.begin() as connection:
         await connection.execute(delete(EvalRun).where(EvalRun.id == run_id))
@@ -110,11 +160,15 @@ async def test_trace_and_grade_constraints_and_cascades(
         assert await connection.scalar(select(func.count()).select_from(Case)) == 0
 
 
-async def test_repositories_write_after_reads_in_same_session(engine: AsyncEngine) -> None:
-    from prismeval.db.engine import create_session_factory
-    from prismeval.db.enums import RunnerType
-    from prismeval.db.repositories import DatasetRepository, EvalRunRepository
+async def test_repo_rolls_back_unserializable_json(engine: AsyncEngine) -> None:
+    async with create_session_factory(engine)() as session:
+        repo = DatasetRepository(session)
+        with pytest.raises(ValidationError, match="cannot be stored in MySQL"):
+            await repo.create_dataset(name="bad", version="v1", metadata={"n": float("nan")})
+        assert await repo.list_datasets() == ([], 0)
 
+
+async def test_repositories_write_after_reads_in_same_session(engine: AsyncEngine) -> None:
     sessions = create_session_factory(engine)
     async with sessions() as session:
         datasets = DatasetRepository(session)
@@ -153,7 +207,7 @@ async def test_trial_insert_failure_rolls_back_prior_batch_and_run(
             text("ALTER TABLE trials ADD CONSTRAINT test_trial_limit CHECK (sample_index < 1000)")
         )
     try:
-        with pytest.raises(IntegrityError):
+        with pytest.raises(DBAPIError) as failure:
             await client.post(
                 "/api/v1/runs",
                 json={
@@ -165,6 +219,7 @@ async def test_trial_insert_failure_rolls_back_prior_batch_and_run(
                     "k": 1001,
                 },
             )
+        assert mysql_error_code(failure.value) == 3819
         async with engine.connect() as connection:
             assert await connection.scalar(select(func.count()).select_from(EvalRun)) == 0
             assert await connection.scalar(select(func.count()).select_from(Trial)) == 0

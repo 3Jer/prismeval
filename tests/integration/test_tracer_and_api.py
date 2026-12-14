@@ -8,12 +8,14 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import AsyncClient, MockTransport, Request, Response
 from redis.asyncio import Redis
-from sqlalchemy import text
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from prismeval.config import Settings
 from prismeval.db.engine import create_session_factory
 from prismeval.db.enums import RunnerType, TrialStatus
+from prismeval.db.models import Trial
+from prismeval.db.types import db_now_plus_seconds
 from prismeval.errors import (
     ExecutionTimeoutError,
     FatalExecutionError,
@@ -231,7 +233,9 @@ async def test_reentry_and_fencing(
             await ingestor.ingest(stale.model_copy(update={"prompt": "stale"}))
     async with factory.begin() as session:
         await session.execute(
-            text("UPDATE trials SET lease_expires_at = clock_timestamp() - interval '1 second'")
+            update(Trial)
+            .where(Trial.id == claim.trial_id)
+            .values(lease_expires_at=db_now_plus_seconds(-1))
         )
     with pytest.raises(LeaseLostError):
         await ingestor.ingest(request.model_copy(update={"prompt": "expired"}))

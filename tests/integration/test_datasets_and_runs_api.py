@@ -39,10 +39,10 @@ def run_data(dataset_id: str, k: int = 1) -> dict[str, str | int]:
     }
 
 
-async def test_health_probes_postgres_and_redis(client: AsyncClient) -> None:
+async def test_health_probes_database_and_redis(client: AsyncClient) -> None:
     response = await client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "postgres": "ok", "redis": "ok"}
+    assert response.json() == {"status": "ok", "database": "ok", "redis": "ok"}
 
 
 async def test_dataset_create_and_list_with_inline_cases(client: AsyncClient) -> None:
@@ -183,7 +183,7 @@ async def test_health_reports_redis_failure(integration_settings: Settings, tmp_
         response = await client.get("/health")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "degraded", "postgres": "ok", "redis": "error"}
+    assert response.json() == {"status": "degraded", "database": "ok", "redis": "error"}
 
 
 @pytest.mark.parametrize(
@@ -192,14 +192,33 @@ async def test_health_reports_redis_failure(integration_settings: Settings, tmp_
         rb'{"name":"bad\u0000name","version":"v1"}',
         rb'{"name":"bad-metadata","version":"v1","metadata":{"nested":["\u0000"]}}',
         rb'{"name":"bad-number","version":"v1","metadata":{"number":1e999}}',
+        rb'{"name":"bad-key","version":"v1","metadata":{"nested":[{"\u0000":1}]}}',
     ],
 )
-async def test_rejects_values_postgres_cannot_store(client: AsyncClient, body: bytes) -> None:
+async def test_rejects_invalid_dataset_values(client: AsyncClient, body: bytes) -> None:
     response = await client.post(
         "/api/v1/datasets", content=body, headers={"Content-Type": "application/json"}
     )
     assert response.status_code == 422
     assert (await client.get("/api/v1/datasets")).json()["total"] == 0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        rb'"tags":["\u0000"]',
+        rb'"input_payload":{"nested":[{"value":-1e999}]}',
+        rb'"grader_config":{"weight":NaN}',
+        rb'"grader_config":{"weight":Infinity}',
+    ],
+)
+async def test_rejects_invalid_case_values(client: AsyncClient, extra: bytes) -> None:
+    dataset_id = await create_dataset(client, "invalid-case")
+    url = f"/api/v1/datasets/{dataset_id}/cases"
+    body = b'{"external_id":"a","title":"case","prompt":"test",' + extra + b"}"
+    response = await client.post(url, content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+    assert (await client.get(url)).json()["total"] == 0
 
 
 @pytest.mark.parametrize("parameter", ["limit", "offset"])

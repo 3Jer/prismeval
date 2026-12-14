@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, field_validator
 
 from .common import ORMResponse
 
@@ -13,7 +14,29 @@ Name256 = Annotated[str, Field(min_length=1, max_length=256)]
 Version = Annotated[str, Field(min_length=1, max_length=64)]
 
 
-class CaseCreate(BaseModel):
+def _validate_value(value: object) -> None:
+    if isinstance(value, str) and "\x00" in value:
+        raise ValueError("Strings cannot contain NUL")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Numbers must be finite")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_value(key)
+            _validate_value(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_value(item)
+
+
+class _DatasetInput(BaseModel):
+    @field_validator("*")
+    @classmethod
+    def validate_value(cls, value: object) -> object:
+        _validate_value(value)
+        return value
+
+
+class CaseCreate(_DatasetInput):
     external_id: Name128
     title: Name256
     prompt: str
@@ -22,7 +45,7 @@ class CaseCreate(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
-class DatasetCreate(BaseModel):
+class DatasetCreate(_DatasetInput):
     name: Name128
     version: Version
     description: str | None = None

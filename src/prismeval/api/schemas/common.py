@@ -24,5 +24,5 @@ class PaginatedResponse[T](BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
-    postgres: DependencyStatus
+    database: DependencyStatus
     redis: DependencyStatus

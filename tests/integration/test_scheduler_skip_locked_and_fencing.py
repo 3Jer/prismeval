@@ -9,13 +9,14 @@ from uuid import UUID
 import pytest
 from httpx import AsyncClient
 from redis.asyncio import Redis
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from prismeval.config import Settings
 from prismeval.db.engine import create_session_factory
 from prismeval.db.enums import EvalRunStatus, TrialStatus
 from prismeval.db.models import EvalRun, Trial
+from prismeval.db.types import db_clock_now
 from prismeval.errors import LeaseLostError
 from prismeval.grader.base import GradeSummary
 from prismeval.runner.mock_runner import MockRunner
@@ -80,6 +81,14 @@ async def test_skip_locked_does_not_lock_parent_run(
     run_id = await make_run(k=20)
     first = await store.claim_next_trial("first", 60)
     assert first is not None and first.run_started_transition
+    with pytest.raises(LeaseLostError):
+        await store.heartbeat(
+            first.trial_id,
+            worker_id="FIRST",
+            attempt=first.attempt,
+            expected_status=TrialStatus.RUNNING,
+            lease_seconds=60,
+        )
     async with create_session_factory(engine).begin() as session:
         await session.execute(select(EvalRun.id).where(EvalRun.id == run_id).with_for_update())
         async with asyncio.timeout(5):
@@ -189,13 +198,21 @@ async def test_heartbeat_rechecks_expiry_after_waiting_for_trial_lock(
     claim = await store.claim_next_trial("worker", 0.5)
     assert claim is not None
     sessions = create_session_factory(engine)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, sessions.begin() as locker:
+    async with (
+        asyncio.timeout(4),
+        engine.connect() as heartbeat_connection,
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as locker,
+    ):
+        heartbeat_id = await heartbeat_connection.scalar(text("SELECT CONNECTION_ID()"))
+        await heartbeat_connection.commit()
+        heartbeat_store = SchedulerStore(async_sessionmaker(heartbeat_connection))
         await locker.execute(select(Trial.id).where(Trial.id == claim.trial_id).with_for_update())
-        locker_pid = await locker.scalar(select(func.pg_backend_pid()))
+        locker_id = await locker.scalar(text("SELECT CONNECTION_ID()"))
 
         async def heartbeat() -> None:
             with pytest.raises(LeaseLostError):
-                await store.heartbeat(
+                await heartbeat_store.heartbeat(
                     claim.trial_id,
                     worker_id="worker",
                     attempt=1,
@@ -207,14 +224,24 @@ async def test_heartbeat_rechecks_expiry_after_waiting_for_trial_lock(
         async with sessions() as observer:
             while not await observer.scalar(
                 text(
-                    "SELECT EXISTS (SELECT FROM pg_stat_activity "
-                    "WHERE :locker_pid = ANY(pg_blocking_pids(pid)))"
+                    "SELECT EXISTS (SELECT 1 FROM performance_schema.data_lock_waits w "
+                    "JOIN performance_schema.threads b ON b.THREAD_ID = w.BLOCKING_THREAD_ID "
+                    "JOIN performance_schema.threads r ON r.THREAD_ID = w.REQUESTING_THREAD_ID "
+                    "WHERE b.PROCESSLIST_ID = :locker_id AND r.PROCESSLIST_ID = :heartbeat_id)"
                 ),
-                {"locker_pid": locker_pid},
+                {"locker_id": locker_id, "heartbeat_id": heartbeat_id},
             ):
                 await asyncio.sleep(0.01)
-        while not await locker.scalar(select(func.clock_timestamp() > claim.lease_expires_at)):
+        while not await locker.scalar(select(db_clock_now() > claim.lease_expires_at)):
             await asyncio.sleep(0.01)
+
+
+async def test_cancel_run_counts_all_batches(store: SchedulerStore, make_run: MakeRun) -> None:
+    run_id = await make_run(k=1001)
+    run, cancelled, progress = await store.cancel_run(run_id)
+    assert run.status == EvalRunStatus.CANCELLED
+    assert cancelled == progress.counts[TrialStatus.CANCELLED] == 1001
+    assert await store.claim_next_trial("other", 60) is None
 
 
 async def test_cancel_recovers_pending_trial_after_claim_transaction_rolls_back(
@@ -225,7 +252,7 @@ async def test_cancel_recovers_pending_trial_after_claim_transaction_rolls_back(
     run_id = await make_run(k=2)
     async with create_session_factory(engine)() as session:
         locked = await session.scalar(
-            select(Trial.id).where(Trial.run_id == run_id).limit(1).with_for_update(of=Trial)
+            select(Trial.id).where(Trial.run_id == run_id).limit(1).with_for_update()
         )
         async with asyncio.timeout(2):
             _, cancelled, progress = await store.cancel_run(run_id)

@@ -18,8 +18,8 @@ def test_settings_defaults(clean_environment: None) -> None:
 
     settings = Settings(_env_file=None)
     assert settings.model_dump() == {
-        "database_url": "postgresql+asyncpg://prismeval:prismeval@localhost:5432/prismeval",
-        "test_database_url": "postgresql+asyncpg://prismeval:prismeval@localhost:5432/prismeval_test",
+        "database_url": "mysql+aiomysql://prismeval:prismeval@localhost:3306/prismeval?charset=utf8mb4",
+        "test_database_url": "mysql+aiomysql://prismeval:prismeval@localhost:3306/prismeval_test?charset=utf8mb4",
         "redis_url": "redis://localhost:6379/0",
         "artifact_backend": "local",
         "artifact_dir": Path("artifacts"),

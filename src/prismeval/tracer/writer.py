@@ -7,11 +7,12 @@ from contextlib import suppress
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, insert, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from prismeval.db.enums import TrialStatus
 from prismeval.db.models import TraceSpan, Trial
+from prismeval.db.types import db_clock_now, db_now
 from prismeval.errors import ArtifactNotFoundError, LeaseLostError, NotFoundError
 from prismeval.storage.base import ArtifactStore
 
@@ -148,8 +149,8 @@ class TraceWriter:
                     Trial.lease_owner == lease_owner,
                     Trial.attempt == attempt,
                     Trial.status == expected_status,
-                    Trial.lease_expires_at > func.now(),
-                    Trial.lease_expires_at > func.clock_timestamp(),
+                    Trial.lease_expires_at > db_now(),
+                    Trial.lease_expires_at > db_clock_now(),
                 )
             )
             if valid is not None:

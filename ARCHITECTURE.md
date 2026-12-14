@@ -21,15 +21,17 @@
 | 维度 | 选型方案 | 决策理由（7 天冲刺 + 高面试 ROI） |
 | :--- | :--- | :--- |
 | **语言与工程底座** | `Python 3.12+` + `uv` + `FastAPI` + `Pydantic v2` + `httpx (async)` | 现代 Python 异步工程标准 |
-| **异步调度与状态机** | **自研 `asyncio` Worker Pool + PostgreSQL 状态机 + Redis** | 砍掉过重的 `Temporal` 与老旧 `Celery`（慎用 `Taskiq`）。亲手实现 `PG FOR UPDATE SKIP LOCKED` 队列抢占、有限状态机（FSM）、心跳租约（Lease）防僵尸任务、断点续跑、Redis Lua 令牌桶限流（RPM/TPM）+ Pub/Sub 推 SSE，面试最能深挖底层后端功底 |
-| **关系型数据库** | `PostgreSQL` + `SQLAlchemy 2.0 (async)` + `Alembic` | 存储题库、Run/Trial 状态机、Span 索引、评分与聚合统计 |
+| **异步调度与状态机** | **自研 `asyncio` Worker Pool + MySQL 8.4 (InnoDB) 状态机 + Redis** | 砍掉过重的 `Temporal` 与老旧 `Celery`（慎用 `Taskiq`）。亲手实现 `MySQL FOR UPDATE SKIP LOCKED` 队列抢占、有限状态机（FSM）、心跳租约（Lease）防僵尸任务、断点续跑、Redis Lua 令牌桶限流（RPM/TPM）+ Pub/Sub 推 SSE，面试最能深挖底层后端功底 |
+| **关系型数据库** | `MySQL 8.4 (InnoDB)` + `SQLAlchemy 2.0 (async)` + `aiomysql` + `Alembic` | 存储题库、Run/Trial 状态机、Span 索引、评分与聚合统计 |
 | **冷数据大对象存储** | **抽象 `ArtifactStore` 接口**（7 天默认 **LocalFS JSONL**，预留 S3 兼容实现如 RustFS / SeaweedFS / 云 OSS） | 规避已停更的 MinIO CE，减少常驻组件运维负担，同时保持代码层 S3 兼容与冷热分离 |
 | **沙箱与执行底座** | 集成 **`Harbor` (`harbor-framework/harbor`)** 作为**执行后端**（以依赖库形式引入，**不 fork、不改源码**）+ `Docker` | `Harbor` 专精「安全地跑一次」：容器沙箱、Terminal-Bench / SWE-bench 生态、verifier 打分、ATIF 轨迹；PrismEval 只通过其官方扩展点（自定义 `BaseAgent`、单 Trial 执行接口）接入，把精力集中在其上层的平台能力（详见 §3.1 职责边界）；同时抽象 `ProtocolRunner` 兼容通用 HTTP/OpenAI/MCP Agent，不局限在 Coding 场景。如需修改 Harbor，走上游 PR |
 | **可观测标准** | 对齐 **OpenTelemetry GenAI** 语义规范（轻量自采，不上重型 Collector） | 工业标准 Trace 树结构，兼顾规范性与轻量落地 |
 | **轻量前端看板** | `React + Vite + Tailwind` | 仅做 3 个高价值页面（任务控制台、Trace 时间轴、A/B Diff 报告），演示质感远胜 Streamlit |
-| **本地编排与质量** | `Docker Compose`（仅拉 `PG + Redis`）+ `pytest` + `GitHub Actions` | 秒级启动，附带 CI 回归门禁示例 |
+| **本地编排与质量** | `Docker Compose`（仅拉 `MySQL + Redis`）+ `pytest` + `GitHub Actions` | 秒级启动，附带 CI 回归门禁示例 |
 
 ---
+
+**Day 8 数据库迁移**采用 `READ COMMITTED` 隔离级别、`utf8mb4_0900_as_cs` 排序规则和 UTC `DATETIME(6)`。Worker 先读取可执行的 Run ID，再用 `FOR UPDATE SKIP LOCKED` 单独锁定 Trial，避免锁住同一 Run 和 Case。续租时用 `NOW(6)` 和 `SYSDATE(6)` 复核租约，防止等锁期间已经到期的 Worker 写回结果。
 
 ## 3. 分层总架构（对标 TreeJCode 逐层演进）
 
@@ -46,7 +48,7 @@ Layer 5｜多维评分与归因层（Grader & Attribution）             [M07, M
 Layer 4｜轨迹可观测与冷热存储层（Tracer & ArtifactStore）     [M06]
         OTel GenAI Span 树: Run → Trial → Turn → LLMCall / ToolCall / CompactEvent / SubAgent
         （由 Harbor ATIF 轨迹 / TreeJCode 事件流 / ProtocolRunner 记录转换而来，不重复解析原始日志）
-        热数据(指标/Token/耗时/Cache 命中率) → PostgreSQL
+        热数据(指标/Token/耗时/Cache 命中率) → MySQL 8.4 (InnoDB)
         冷数据(大段 Prompt / Tool Output / Git Patch) → ArtifactStore(JSONL)
 ──────────────────────────────────────────────────────────────────────────────────────────
 Layer 3｜沙箱与被测体适配层（Runner & Sandbox）               [M04, M05]
@@ -56,11 +58,11 @@ Layer 3｜沙箱与被测体适配层（Runner & Sandbox）               [M04, 
         └── ProtocolRunner（通用 HTTP / OpenAI / MCP 多轮工具 Agent）
 ──────────────────────────────────────────────────────────────────────────────────────────
 Layer 2｜异步调度与状态机引擎（Scheduler & Control Plane）    [M02, M03] ★ 后端核心
-        EvalRun 扇出 M×K Trial · PG FOR UPDATE SKIP LOCKED 抢占 · Trial FSM
+        EvalRun 扇出 M×K Trial · MySQL FOR UPDATE SKIP LOCKED 抢占 · Trial FSM
         心跳租约(Lease)超时回收 · 幂等断点续跑 · 沙箱并发池 · Redis Lua 限流 · SSE 实时进度
 ──────────────────────────────────────────────────────────────────────────────────────────
 Layer 1｜基础设施与领域模型层（Foundation & Domain）          [M01]
-        FastAPI + Pydantic v2 + SQLAlchemy 2.0(async) + Alembic + PG + Redis + ArtifactStore
+        FastAPI + Pydantic v2 + SQLAlchemy 2.0(async) + Alembic + MySQL + Redis + ArtifactStore
 ```
 
 ### 3.1 与 Harbor 的职责边界
@@ -70,7 +72,7 @@ Layer 1｜基础设施与领域模型层（Foundation & Domain）          [M01]
 | 维度 | Harbor（执行层，直接复用） | PrismEval（平台层，自研核心） |
 | :--- | :--- | :--- |
 | **运行形态** | CLI 驱动的单次 Job 批量执行，进程内并发（`--n-concurrent`） | 常驻服务 + 可水平扩展的多 Worker，API / CLI / CI 多入口提交 |
-| **调度与容错** | 单进程内调度 Trial | PG 持久化 Trial FSM、`SKIP LOCKED` 跨进程抢占、心跳租约 + Fencing 防僵尸写入、崩溃后幂等续跑（已完成 Trial 绝不重跑） |
+| **调度与容错** | 单进程内调度 Trial | MySQL 持久化 Trial FSM、`SKIP LOCKED` 跨进程抢占、心跳租约 + Fencing 防僵尸写入、崩溃后幂等续跑（已完成 Trial 绝不重跑） |
 | **资源治理** | 并发数单参数控制 | 全局 Redis Lua 令牌桶（RPM/TPM），多个实验共享同一 API Key 配额；沙箱并发池 |
 | **评分** | verifier 产出 reward（结果维度） | 复用其 reward 作为 `outcome`，补齐 `trajectory / safety / efficiency` 三维 + 失败根因归因 + LLM-as-a-Judge |
 | **轨迹** | ATIF 原始轨迹记录 | ATIF → OTel GenAI Span 树入库，冷热分离、可查询、可回放 |
@@ -106,7 +108,7 @@ PENDING ──(Worker SKIP LOCKED 抢占)──▶ RUNNING ──(执行完成)�
                                               ├──(不可重试错误)─▶ FAILED
                                               └──(用户取消)─────▶ CANCELLED
 ```
-- **断点续跑**：Worker 异常崩溃后，后台巡检将 `lease_expires_at < now()` 且未达重试上限的 `RUNNING/GRADING` Trial 安全重置回 `PENDING`（幂等清理残留容器，已完成的 Trial 绝不重跑，避免重复烧 Token）。
+- **断点续跑**：Worker 异常崩溃后，后台巡检将 `lease_expires_at < NOW(6)` 且未达重试上限的 `RUNNING/GRADING` Trial 安全重置回 `PENDING`（幂等清理残留容器，已完成的 Trial 绝不重跑，避免重复烧 Token）。
 
 ---
 
@@ -116,7 +118,7 @@ PENDING ──(Worker SKIP LOCKED 抢占)──▶ RUNNING ──(执行完成)�
 /home/yefei/projects/prismeval/
 ├── ARCHITECTURE.md               # 本文件：总架构与演进计划
 ├── pyproject.toml                # uv 依赖与工具配置
-├── docker-compose.yml            # PostgreSQL + Redis
+├── docker-compose.yml            # MySQL 8.4 (InnoDB) + Redis
 ├── alembic/                      # 数据库迁移脚本
 ├── src/prismeval/
 │   ├── config.py                 # 环境变量与配置管理
@@ -140,10 +142,10 @@ PENDING ──(Worker SKIP LOCKED 抢占)──▶ RUNNING ──(执行完成)�
 
 | 天数 | 对应模块 | 核心开发内容 | 每日可验证验收标准 |
 | :--- | :--- | :--- | :--- |
-| **Day 1** | L1: M01 | `Docker Compose`（PG+Redis）、`uv` + `FastAPI` 骨架、6 张核心表与 Alembic 迁移、`ArtifactStore`（LocalFS）、Dataset/Case/EvalRun CRUD | `pytest` 跑通建题库并创建 `EvalRun`，自动扇出 `M×K` 条 `PENDING` Trial |
-| **Day 2** | L2: M02–M03 | `asyncio` Worker Pool + PG `SKIP LOCKED` + Trial FSM + 租约心跳与僵尸回收 + 断点续跑 + Redis Lua 令牌桶限流 + SSE 进度流 | Mock Runner 并发跑 30 个 Trial，中途 `kill -9` Worker 重启后零重复续跑，SSE 实时刷新 |
+| **Day 1** | L1: M01 | `Docker Compose`（MySQL+Redis）、`uv` + `FastAPI` 骨架、6 张核心表与 Alembic 迁移、`ArtifactStore`（LocalFS）、Dataset/Case/EvalRun CRUD | `pytest` 跑通建题库并创建 `EvalRun`，自动扇出 `M×K` 条 `PENDING` Trial |
+| **Day 2** | L2: M02–M03 | `asyncio` Worker Pool + MySQL `SKIP LOCKED` + Trial FSM + 租约心跳与僵尸回收 + 断点续跑 + Redis Lua 令牌桶限流 + SSE 进度流 | Mock Runner 并发跑 30 个 Trial，中途 `kill -9` Worker 重启后零重复续跑，SSE 实时刷新 |
 | **Day 3** | L3: M04–M05 | 统一 `AgentRunner` 接口；`HarborRunner` 调用 Harbor 单 Trial 执行接口（并发由 PrismEval 调度层控制，补超时/清场）；TreeJCode 实现为 Harbor 自定义 `BaseAgent`；`ProtocolRunner` | 一键在隔离容器并发跑通 2~3 道真实编码题，回收 ATIF 轨迹、verifier reward 与 Diff 且无残留容器 |
-| **Day 4** | L4: M06 | 将 Harbor ATIF 轨迹 / TreeJCode 事件流转换为对齐 OTel GenAI 语义的嵌套 Span 树；Token/耗时/Prompt Cache 命中率进 PG；大 Payload 落 `ArtifactStore` | API 可查任意 Trial 完整嵌套 Trace 树，大段 Prompt/Tool 输出按需懒加载 |
+| **Day 4** | L4: M06 | 将 Harbor ATIF 轨迹 / TreeJCode 事件流转换为对齐 OTel GenAI 语义的嵌套 Span 树；Token/耗时/Prompt Cache 命中率进 MySQL；大 Payload 落 `ArtifactStore` | API 可查任意 Trial 完整嵌套 Trace 树，大段 Prompt/Tool 输出按需懒加载 |
 | **Day 5** | L5: M07–M08 | 插件化 Grader：复用 Harbor verifier reward 作为 outcome + 安全红线断言 + 轨迹效率/死循环规则 + LLM-as-a-Judge（Rubric）+ 失败根因自动标签 | Trial 跑完自动进入 `GRADING`，落库四维分数与根因标签（如 `ToolArgError` / `SafetyViolation`） |
 | **Day 6** | L6: M09–M10 | `Pass@k / Pass^k` 统计、A/B Run Diff（标红 Regression 退化题与成本变化）、CLI 门禁命令；React+Vite 3 页极简看板 | 前端端到端跑通「发起评测 → 看实时进度 → 回放 Trace 时间轴 → 看 A/B Diff」 |
 | **Day 7** | L6: M10 | 准备 2 套题集（SWE/Terminal-Bench 子集 + TreeJCode 安全红队/长上下文专项集），真实跑 **TreeJCode v1 vs v2** 出量化报告；补全单测、CI 门禁、README 与 2 分钟演示录屏 | 拿到真实可复现的 v1 vs v2 提升数据，具备随时现场演示与面试深挖条件 |

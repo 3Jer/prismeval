@@ -8,14 +8,15 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from redis.asyncio import Redis
-from sqlalchemy import select, text
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from prismeval.api.app import create_app
 from prismeval.config import Settings
 from prismeval.db.engine import create_session_factory
 from prismeval.db.enums import RunnerType, TrialStatus
-from prismeval.db.models import Case
+from prismeval.db.models import Case, Trial
+from prismeval.db.types import db_now_plus_seconds
 from prismeval.errors import LeaseLostError
 from prismeval.runner.protocol_runner import ProtocolRunner
 from prismeval.runner.registry import RunnerRegistry
@@ -240,11 +241,9 @@ async def test_grades_fencing_and_regrade(
             await grade(owner, attempt, status)
     async with factory.begin() as session:
         await session.execute(
-            text("""
-            UPDATE trials SET lease_expires_at = clock_timestamp() - interval '1 second'
-            WHERE id = :id
-        """),
-            {"id": first.trial_id},
+            update(Trial)
+            .where(Trial.id == first.trial_id)
+            .values(lease_expires_at=db_now_plus_seconds(-1))
         )
     with pytest.raises(LeaseLostError):
         await grade("new", 2)
@@ -271,11 +270,9 @@ async def test_grades_fencing_and_regrade(
 
     async with factory.begin() as session:
         await session.execute(
-            text("""
-            UPDATE trials SET lease_expires_at = clock_timestamp() + interval '1 minute'
-            WHERE id = :id
-        """),
-            {"id": first.trial_id},
+            update(Trial)
+            .where(Trial.id == first.trial_id)
+            .values(lease_expires_at=db_now_plus_seconds(60))
         )
     await scheduler.transition_trial(
         first.trial_id,

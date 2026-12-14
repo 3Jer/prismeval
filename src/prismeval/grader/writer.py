@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, insert, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from prismeval.db.enums import TrialStatus
 from prismeval.db.models import GradeResult, Trial
+from prismeval.db.types import db_clock_now, db_now
 from prismeval.errors import LeaseLostError, NotFoundError
 
 from .base import GradeItem, GradeRecord
@@ -39,11 +40,16 @@ class GradeWriter:
             await session.execute(delete(GradeResult).where(GradeResult.trial_id == trial_id))
             records = []
             if items:
-                result = await session.scalars(
-                    insert(GradeResult).returning(GradeResult),
-                    [{"trial_id": trial_id, **item.model_dump(mode="json")} for item in items],
+                rows = [
+                    {"id": uuid4(), "trial_id": trial_id, **item.model_dump(mode="json")}
+                    for item in items
+                ]
+                await session.execute(insert(GradeResult), rows)
+                fetched = await session.scalars(
+                    select(GradeResult).where(GradeResult.trial_id == trial_id)
                 )
-                records = [GradeRecord.model_validate(row) for row in result]
+                by_id = {row.id: row for row in fetched}
+                records = [GradeRecord.model_validate(by_id[row["id"]]) for row in rows]
             if fenced:
                 await self._validate_lease(session, trial_id, attempt, lease_owner, expected_status)
         return records
@@ -67,8 +73,8 @@ class GradeWriter:
                     Trial.attempt == attempt,
                     Trial.lease_owner == lease_owner,
                     Trial.status == expected_status,
-                    Trial.lease_expires_at > func.now(),
-                    Trial.lease_expires_at > func.clock_timestamp(),
+                    Trial.lease_expires_at > db_now(),
+                    Trial.lease_expires_at > db_clock_now(),
                 )
             )
             if valid is not None:

@@ -70,7 +70,7 @@ def get_trace_query_service(
 TraceQuery = Annotated[TraceQueryService, Depends(get_trace_query_service)]
 
 
-async def _postgres_status(engine: AsyncEngine) -> DependencyStatus:
+async def _database_status(engine: AsyncEngine) -> DependencyStatus:
     try:
         async with asyncio.timeout(_HEALTH_TIMEOUT):
             await probe_database(engine)
@@ -88,12 +88,12 @@ async def _redis_status(redis: Redis) -> DependencyStatus:
 
 
 async def get_health(request: Request) -> HealthResponse:
-    postgres, redis = await asyncio.gather(
-        _postgres_status(request.app.state.engine), _redis_status(request.app.state.redis)
+    database, redis = await asyncio.gather(
+        _database_status(request.app.state.engine), _redis_status(request.app.state.redis)
     )
     return HealthResponse(
-        status="ok" if postgres == redis == "ok" else "degraded",
-        postgres=postgres,
+        status="ok" if database == redis == "ok" else "degraded",
+        database=database,
         redis=redis,
     )
 

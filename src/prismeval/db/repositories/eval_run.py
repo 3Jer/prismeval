@@ -5,9 +5,7 @@ from itertools import batched
 from typing import TypedDict
 from uuid import UUID, uuid4
 
-from sqlalchemy import any_, func, insert, literal, select
-from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from prismeval.errors import NotFoundError, ValidationError
@@ -16,7 +14,7 @@ from ..engine import commit_on_success
 from ..enums import EvalRunStatus, RunnerType, TrialStatus
 from ..models import Case, Dataset, EvalRun, JsonObject, Trial
 
-_MAX_POSTGRES_INTEGER = 2**31 - 1
+_MAX_INT32 = 2**31 - 1
 
 
 class _NewTrial(TypedDict):
@@ -55,7 +53,7 @@ class EvalRunRepository:
             selected_ids = await self._select_case_ids(dataset_id, case_ids)
             total_trials = len(selected_ids) * k
             if not all(
-                1 <= value <= _MAX_POSTGRES_INTEGER
+                1 <= value <= _MAX_INT32
                 for value in (k, max_attempts, timeout_seconds, total_trials)
             ):
                 raise ValidationError("Trial count and run limits must be positive 32-bit integers")
@@ -86,11 +84,22 @@ class EvalRunRepository:
         if await self._session.get(Dataset, dataset_id) is None:
             raise NotFoundError(f"Dataset {dataset_id} not found")
         requested = set(case_ids) if case_ids is not None else None
-        statement = select(Case.id).where(Case.dataset_id == dataset_id)
-        if requested is not None:
-            requested_ids = literal(list(requested), type_=ARRAY(PG_UUID(as_uuid=True)))
-            statement = statement.where(Case.id == any_(requested_ids))
-        selected = list(await self._session.scalars(statement.order_by(Case.created_at, Case.id)))
+        if requested is None:
+            statement = select(Case.id).where(Case.dataset_id == dataset_id)
+            selected = list(
+                await self._session.scalars(statement.order_by(Case.created_at, Case.id))
+            )
+        else:
+            matches = []
+            for chunk in batched(requested, 1000):
+                rows = await self._session.execute(
+                    select(Case.id, Case.created_at).where(
+                        Case.dataset_id == dataset_id, Case.id.in_(chunk)
+                    )
+                )
+                matches.extend(rows)
+            matches.sort(key=lambda row: (row.created_at, row.id))
+            selected = [row.id for row in matches]
         if requested is not None and len(selected) != len(requested):
             raise ValidationError("All case IDs must exist and belong to the selected dataset")
         if not selected:

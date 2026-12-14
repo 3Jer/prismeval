@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  PRISMEVAL_DATABASE_URL: postgresql+asyncpg://prismeval:prismeval@127.0.0.1:5432/prismeval
-  PRISMEVAL_TEST_DATABASE_URL: postgresql+asyncpg://prismeval:prismeval@127.0.0.1:5432/prismeval_test
+  PRISMEVAL_DATABASE_URL: mysql+aiomysql://prismeval:prismeval@127.0.0.1:3306/prismeval?charset=utf8mb4
+  PRISMEVAL_TEST_DATABASE_URL: mysql+aiomysql://prismeval:prismeval@127.0.0.1:3306/prismeval_test?charset=utf8mb4
   PRISMEVAL_REDIS_URL: redis://127.0.0.1:6379/0
 
 jobs:
@@ -27,16 +27,17 @@ jobs:
   backend-integration:
     runs-on: ubuntu-latest
     services:
-      postgres:
-        image: postgres:16-alpine
+      mysql:
+        image: mysql:8.4
         env:
-          POSTGRES_USER: prismeval
-          POSTGRES_PASSWORD: prismeval
-          POSTGRES_DB: prismeval
-        ports: ["5432:5432"]
+          MYSQL_ROOT_PASSWORD: prismeval_root
+          MYSQL_DATABASE: prismeval
+          MYSQL_USER: prismeval
+          MYSQL_PASSWORD: prismeval
+        ports: ["3306:3306"]
         options: >-
-          --health-cmd "pg_isready -U prismeval -d prismeval"
-          --health-interval 5s --health-timeout 3s --health-retries 10
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u prismeval -pprismeval"
+          --health-interval 5s --health-timeout 3s --health-retries 15
       redis:
         image: redis:7-alpine
         ports: ["6379:6379"]
@@ -48,7 +49,15 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --frozen
-      - run: PGPASSWORD=prismeval psql -h 127.0.0.1 -U prismeval -d prismeval -v ON_ERROR_STOP=1 -f scripts/init-test-db.sql
+      - name: Configure MySQL and create test database
+        run: |
+          MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root <<'SQL'
+          SET GLOBAL transaction_isolation = 'READ-COMMITTED';
+          SET GLOBAL time_zone = '+00:00';
+          SET GLOBAL collation_server = 'utf8mb4_0900_as_cs';
+          ALTER DATABASE prismeval CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs;
+          SQL
+          MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root < scripts/init-test-db.sql
       - run: uv run alembic upgrade head
       - run: uv run pytest tests/integration -m "integration and not docker" -v
 
@@ -65,16 +74,17 @@ jobs:
     runs-on: ubuntu-latest
     needs: [backend-unit]
     services:
-      postgres:
-        image: postgres:16-alpine
+      mysql:
+        image: mysql:8.4
         env:
-          POSTGRES_USER: prismeval
-          POSTGRES_PASSWORD: prismeval
-          POSTGRES_DB: prismeval
-        ports: ["5432:5432"]
+          MYSQL_ROOT_PASSWORD: prismeval_root
+          MYSQL_DATABASE: prismeval
+          MYSQL_USER: prismeval
+          MYSQL_PASSWORD: prismeval
+        ports: ["3306:3306"]
         options: >-
-          --health-cmd "pg_isready -U prismeval -d prismeval"
-          --health-interval 5s --health-timeout 3s --health-retries 10
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u prismeval -pprismeval"
+          --health-interval 5s --health-timeout 3s --health-retries 15
       redis:
         image: redis:7-alpine
         ports: ["6379:6379"]
@@ -86,6 +96,15 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --frozen
+      - name: Configure MySQL and create test database
+        run: |
+          MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root <<'SQL'
+          SET GLOBAL transaction_isolation = 'READ-COMMITTED';
+          SET GLOBAL time_zone = '+00:00';
+          SET GLOBAL collation_server = 'utf8mb4_0900_as_cs';
+          ALTER DATABASE prismeval CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs;
+          SQL
+          MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root < scripts/init-test-db.sql
       - run: uv run alembic upgrade head
       - name: Verify both gate outcomes
         shell: bash

@@ -11,7 +11,7 @@ from sqlalchemy.orm import with_expression
 
 from prismeval.errors import ConflictError, NotFoundError
 
-from ..engine import commit_on_success
+from ..engine import commit_on_success, mysql_error_code
 from ..models import Case, Dataset, JsonObject
 
 
@@ -56,7 +56,7 @@ class DatasetRepository:
                 await self._session.flush()
                 self._session.add_all(Case(dataset_id=dataset.id, **data) for data in cases)
         except IntegrityError as exc:
-            if getattr(exc.orig, "sqlstate", None) == "23505":
+            if mysql_error_code(exc) == 1062:
                 raise ConflictError("Dataset version or case external ID already exists") from exc
             raise
         dataset.case_count = len(cases)
@@ -114,10 +114,10 @@ class DatasetRepository:
                 rows = [Case(dataset_id=dataset_id, **data) for data in cases]
                 self._session.add_all(rows)
         except IntegrityError as exc:
-            sqlstate = getattr(exc.orig, "sqlstate", None)
-            if sqlstate == "23505":
+            errno = mysql_error_code(exc)
+            if errno == 1062:
                 raise ConflictError("Case external ID already exists in this dataset") from exc
-            if sqlstate == "23503":
+            if errno == 1452:
                 raise NotFoundError(f"Dataset {dataset_id} not found") from exc
             raise
         return rows

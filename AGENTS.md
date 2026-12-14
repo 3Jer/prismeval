@@ -9,7 +9,7 @@
 **PrismEval** 是一个面向多轮、有状态、带工具副作用 Agent 的离线/回归评测与轨迹归因平台（全栈 Python 后端 + 轻量 React 看板），与自研 Coding Agent **TreeJCode** 形成「构建 → 评测 → 归因 → 迭代」闭环。
 
 **每次开工前必做**：
-1. 通读 `ARCHITECTURE.md`，确认全局 6 层架构、领域模型与 7 天演进边界。
+1. 通读 `ARCHITECTURE.md`，确认全局 6 层架构、领域模型与 7 天演进边界及 Day 8 数据库迁移约定。
 2. 阅读当前任务对应的 Spec 文件（位于 `docs/specs/`），**严格只实现 Spec 中「做什么」范围的内容**，不提前写后续天的代码，也不顺手重构无关模块。
 3. 涉及 Harbor 接入时，先阅读 `docs/harbor-audit.md`（若尚未生成，须先核实上游源码再编码）。
 
@@ -23,7 +23,7 @@
 ├── ARCHITECTURE.md             # 顶层架构与 7 天演进蓝图
 ├── pyproject.toml              # uv 依赖与 ruff / pytest 配置
 ├── .python-version             # 锁定 Python 3.12
-├── docker-compose.yml          # 仅拉起 PostgreSQL + Redis
+├── docker-compose.yml          # 仅拉起 MySQL 8.4 (InnoDB) + Redis
 ├── alembic/                    # 数据库迁移脚本（所有表变更必须走迁移）
 ├── docs/
 │   ├── harbor-audit.md         # Harbor 上游源码核实记录
@@ -47,7 +47,7 @@
 └── tests/
     ├── conftest.py             # 共享测试夹具
     ├── unit/                   # 纯单测（零外部依赖）
-    └── integration/            # 真实 PG/Redis 集成测试（@pytest.mark.integration）
+    └── integration/            # 真实 MySQL/Redis 集成测试（@pytest.mark.integration）
 ```
 
 **分层文件放置原则**：
@@ -61,7 +61,7 @@
 
 - **路径约束**：仓库位于 WSL Linux ext4（`/home/yefei/projects/prismeval`），禁止跨 `/mnt/c` 读写或运行代码。
 - **Python 与包管理**：严格使用 **`uv`** 管理依赖与虚拟环境，Python 版本由 `.python-version` 锁定为 **`3.12`**。**禁止**使用裸 `pip install` 或系统 Python。
-- **本地基础设施**：通过 `docker compose up -d` 启动 PostgreSQL 与 Redis，不引入额外常驻中间件。
+- **本地基础设施**：通过 `docker compose up -d` 启动 MySQL 8.4 (InnoDB) 与 Redis，不引入额外常驻中间件。
 
 常用标准命令：
 
@@ -69,7 +69,7 @@
 # 依赖同步与环境初始化
 uv sync
 
-# 启动/停止本地 PG + Redis
+# 启动/停止本地 MySQL + Redis
 docker compose up -d
 docker compose down
 
@@ -82,8 +82,8 @@ uv run ruff check .
 uv run ruff format --check .
 
 # 运行测试
-uv run pytest tests/unit                      # 纯单测（无需 PG/Redis）
-uv run pytest tests/integration               # 集成测试（需 PG + Redis）
+uv run pytest tests/unit                      # 纯单测（无需 MySQL/Redis）
+uv run pytest tests/integration               # 集成测试（需 MySQL + Redis）
 uv run pytest                                 # 全量测试
 ```
 
@@ -117,12 +117,12 @@ uv run pytest                                 # 全量测试
 
 ## 5. 核心工程不变量（Invariants）
 
-1. **Trial FSM 单口流转**：所有 `Trial` 状态变更必须经由 `scheduler/fsm.py` 校验合法流转，禁止在业务代码中直接 `trial.status = ...` 绕过状态机。
+1. **Trial FSM 单口流转**：所有 `Trial` 状态变更必须经由 `scheduler/fsm.py` 校验合法流转，抢占时仅对 `trials` 单表执行 `FOR UPDATE SKIP LOCKED`，禁止通过 JOIN 一并锁定父表。禁止在业务代码中直接 `trial.status = ...` 绕过状态机。
 2. **租约与 Fencing 防僵尸写**：Worker 对已抢占的 Trial 进行心跳续租、状态推进或结果回写时，SQL `WHERE` 条件**必须携带** `lease_owner = :worker_id`（及预期状态/租约未过期校验）；若影响行数为 0，立即抛出 `LeaseLostError` 并中止写入，严禁覆盖已被 Reaper 回收重派的任务。
 3. **幂等断点续跑**：`SUCCEEDED` 的 Trial 在重试或恢复执行时**绝对不可重跑**，避免重复消耗 LLM Token；Reaper 回收超时 Trial 时需幂等清理残留容器/资源。
-4. **冷热存储严格分离**：完整 Prompt、Tool stdout/stderr、Git Patch、ATIF 原文等大对象**必须**经由 `ArtifactStore` 写入（落 LocalFS JSONL 或未来 S3），PostgreSQL `trace_spans` / `trials` 仅存可聚合的热字段与指针（`payload_ref` / `artifact_prefix`）。`storage/local.py` 之外严禁硬编码本地存储路径或直接 `open()` 读写产物目录。
-5. **全异步 I/O**：DB（`SQLAlchemy 2.0 async` + `asyncpg`）、Redis（`redis.asyncio`）、HTTP（`httpx.AsyncClient`）全链路异步。若调用同步阻塞库（如部分 Harbor/Docker API），必须通过 `asyncio.to_thread` 隔离，禁止阻塞事件循环。
-6. **统一 UTC 时间**：所有时间戳统一使用 `datetime.now(timezone.utc)`，PostgreSQL 字段统一使用 `TIMESTAMPTZ`（`DateTime(timezone=True)`）。
+4. **冷热存储严格分离**：完整 Prompt、Tool stdout/stderr、Git Patch、ATIF 原文等大对象**必须**经由 `ArtifactStore` 写入（落 LocalFS JSONL 或未来 S3），MySQL 8.4 (InnoDB) `trace_spans` / `trials` 仅存可聚合的热字段与指针（`payload_ref` / `artifact_prefix`）。`storage/local.py` 之外严禁硬编码本地存储路径或直接 `open()` 读写产物目录。
+5. **全异步 I/O**：DB（`SQLAlchemy 2.0 async` + `aiomysql`）、Redis（`redis.asyncio`）、HTTP（`httpx.AsyncClient`）全链路异步。若调用同步阻塞库（如部分 Harbor/Docker API），必须通过 `asyncio.to_thread` 隔离，禁止阻塞事件循环。
+6. **统一 UTC 时间**：所有时间戳统一使用 `datetime.now(timezone.utc)`，MySQL 8.4 (InnoDB) 字段统一使用 `DATETIME(6)`（`UTCDateTime`）。数据库连接使用 `READ COMMITTED`、`+00:00` 与 `utf8mb4_0900_as_cs`。
 7. **迁移唯一真理**：所有数据库表结构变更必须伴随 Alembic 迁移脚本，生产/应用代码路径严禁调用 `Base.metadata.create_all()`。
 
 ---
@@ -138,9 +138,9 @@ uv run pytest                                 # 全量测试
 
 ### 6.2 测试分级与真实性要求
 
-- **单元测试（`tests/unit/`）**：零外部依赖（不依赖 PG、Redis、Docker、外网、LLM API Key），覆盖 FSM 合法/非法流转、Pass@k / Pass^k 数学计算、ATIF → OTel 转换、Grader 规则、ArtifactStore 路径防穿越等。
-- **集成测试（`tests/integration/`）**：使用 `@pytest.mark.integration` 标记，连接 `docker-compose.yml` 提供的真实 PostgreSQL 与 Redis，并在每个用例间做好库/键清理隔离。
-- **禁止虚假 Mock**：集成测试中**严禁 Mock 掉核心后端机制**——`FOR UPDATE SKIP LOCKED` 并发互斥、租约超时回收与 Fencing 冲突、Redis Lua 原子限流必须在真实 PG / Redis 上实测通过。
+- **单元测试（`tests/unit/`）**：零外部依赖（不依赖 MySQL、Redis、Docker、外网、LLM API Key），覆盖 FSM 合法/非法流转、Pass@k / Pass^k 数学计算、ATIF → OTel 转换、Grader 规则、ArtifactStore 路径防穿越等。
+- **集成测试（`tests/integration/`）**：使用 `@pytest.mark.integration` 标记，连接 `docker-compose.yml` 提供的真实 MySQL 8.4 (InnoDB) 与 Redis，并在每个用例间做好库/键清理隔离。
+- **禁止虚假 Mock**：集成测试中**严禁 Mock 掉核心后端机制**——`FOR UPDATE SKIP LOCKED` 并发互斥、租约超时回收与 Fencing 冲突、Redis Lua 原子限流必须在真实 MySQL / Redis 上实测通过。
 
 ---
 
