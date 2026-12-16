@@ -558,3 +558,101 @@ async def test_attempt_cleanup_matches_exact_projects(
     await runner.cleanup(trial_id, execution_request.artifact_prefix)
     assert matched == projects[:-1]
     assert {path.name for path in work_dir.iterdir()} == {"unrelated"}
+
+
+@pytest.mark.parametrize("name", ["bad-name", "bad", "9BAD", "MISSING", "EMPTY", "API_KEY"])
+async def test_rejects_invalid_environment(
+    execution_request: TrialExecutionRequest,
+    tmp_path: Path,
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MISSING", raising=False)
+    monkeypatch.setenv("EMPTY", "")
+    monkeypatch.setenv("API_KEY", "duplicate")
+    execution_request.agent_config["harbor"]["agent"] = {"env_from_host": [name]}
+    with pytest.raises(FatalExecutionError) as error:
+        await harbor_runner._build_trial_config(execution_request, "trial", tmp_path)
+    if name in {"MISSING", "EMPTY"}:
+        assert str(error.value) == f"Missing required host environment variable: {name}"
+
+
+async def test_host_env_kept_out_of_artifacts_and_exceptions(
+    tmp_path: Path, execution_request: TrialExecutionRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "sensitive-secret-123"
+    monkeypatch.setenv("MY_SETTING", secret)
+    execution_request.agent_config = {
+        "harbor": {"agent": {"env": {"MODE": "test"}, "env_from_host": ["MY_SETTING"]}}
+    }
+
+    class EchoResult(FakeResult):
+        def model_dump(self, *, mode: str) -> dict[str, Any]:
+            return {"config": {"agent": {"env": {"MY_SETTING": secret}}}, "message": secret}
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        assert config.agent.env == {"MODE": "test", "MY_SETTING": secret}
+        return FakeTrial(config, result=EchoResult("AgentError", reward=None, message=secret))
+
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    with pytest.raises(FatalExecutionError) as error:
+        await runner.run(execution_request, store)
+    assert secret not in str(error.value)
+    assert secret not in execution_request.model_dump_json()
+    for key in ("harbor_result", "execution"):
+        assert secret not in json.dumps(await store.get_json(f"trial/attempt_1/{key}.json"))
+
+
+def test_plaintext_config_rejected_before_persistence() -> None:
+    from prismeval.api.schemas.eval_run import EvalRunCreate
+    from prismeval.errors import ValidationError
+
+    with pytest.raises(ValidationError) as exc:
+        EvalRunCreate(
+            name="x",
+            dataset_id=uuid4(),
+            runner_type="harbor",
+            agent_name="treejcode",
+            agent_version="v1",
+            agent_config={"harbor": {"agent": {"env": {"TREEJCODE_API_KEY": "secret-value"}}}},
+        )
+    assert "secret-value" not in str(exc.value)
+
+
+async def test_secret_redacted_in_partial_outputs_and_debug_logs(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "sensitive-echo-value"
+    monkeypatch.setenv("TREEJCODE_API_KEY", secret)
+    execution_request.agent_config = {"harbor": {"agent": {"env_from_host": ["TREEJCODE_API_KEY"]}}}
+
+    class PartialTrial(FakeTrial):
+        async def exec(self, command: str, *, timeout_sec: int) -> SimpleNamespace:
+            raise RuntimeError(secret)
+
+        async def run(self) -> FakeResult:
+            result = await super().run()
+            (self.path / "agent" / "events.jsonl").write_text(
+                json.dumps({"type": "tool_result", "arguments": {secret: secret}})
+            )
+            (self.path / "agent" / "trajectory.json").write_text(
+                json.dumps({"steps": [{"source": "agent", "message": secret}]})
+            )
+            (self.path / "verifier" / "test-stdout.txt").write_text(secret)
+            return result
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        return PartialTrial(config)
+
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    with caplog.at_level("DEBUG", logger=harbor_runner.__name__):
+        result = await runner.run(execution_request, store)
+    assert secret not in caplog.text
+    assert secret not in result.model_dump_json()
+    for key in result.metadata["artifact_refs"].values():
+        assert secret.encode() not in await store.get_bytes(key)

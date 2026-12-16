@@ -240,3 +240,53 @@ async def test_missing_events_do_not_hide_cli_exit_code(
             "Prompt", env, treejcode_agent.AgentContext()
         )
     assert "events.jsonl" in caplog.text
+
+
+async def test_offline_setup_and_cleanup(tmp_path: Path) -> None:
+    package = tmp_path / "bundle.tar.gz"
+    agent = treejcode_agent.TreeJCodeHarborAgent(
+        tmp_path, upload_bundle_path=str(package), python_bin="python3.12"
+    )
+    env = FakeEnvironment()
+    with pytest.raises(FileNotFoundError):
+        await agent.setup(env)
+    package.write_bytes(b"test archive")
+    await agent.setup(env)
+    assert env.uploads == {"/tmp/treejcode-bundle.tar.gz": b"test archive"}
+    commands = [args for args, _ in env.commands]
+    assert commands[0][:2] == ["tar", "-xzf"] or commands[0][0] == "mkdir"
+    assert [
+        "python3.12",
+        "-m",
+        "pip",
+        "install",
+        "--no-index",
+        "--find-links",
+        "/tmp/treejcode-wheels",
+        "--no-deps",
+        "/tmp/treejcode-wheels/*.whl",
+    ] in commands
+    assert commands[-1][:2] == ["rm", "-rf"]
+    assert all(options["timeout_sec"] for _, options in env.commands)
+
+
+@pytest.mark.parametrize("key", ["cache_write_tokens", "cache_creation_input_tokens"])
+def test_atif_precise_metrics(key: str) -> None:
+    trajectory = treejcode_agent.build_atif_trajectory(
+        "fix",
+        [
+            {
+                "type": "llm_response",
+                "latency_ms": 200,
+                "usage": {key: 42},
+                "tool_calls": [{"id": "a", "name": "inspect", "arguments": {}}],
+            },
+            {"type": "tool_result", "tool_call_id": "a", "latency_ms": 12, "content": "ok"},
+            {"type": "llm_response", "message": "done"},
+        ],
+    )
+    step = trajectory.steps[1]
+    assert step.extra == {"latency_ms": 200}
+    assert step.metrics.extra["cache_write_tokens"] == 42
+    assert step.observation.results[0].extra == {"latency_ms": 12, "is_error": False}
+    assert trajectory.steps[2].extra is None

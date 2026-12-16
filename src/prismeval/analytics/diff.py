@@ -27,7 +27,7 @@ _STATUS_ORDER = {
 }
 
 
-def _representative_trial(case: CaseSummary) -> UUID | None:
+def representative_trial(case: CaseSummary) -> UUID | None:
     trial = min(
         case.trials,
         key=lambda trial: (
@@ -80,8 +80,8 @@ def _case_diff(baseline: CaseSummary, candidate: CaseSummary) -> CaseDiffItem:
         candidate_cache_hit_rate=candidate.cache_hit_rate,
         baseline_failure_tags=list(baseline.failure_tag_counts),
         candidate_failure_tags=list(candidate.failure_tag_counts),
-        baseline_trial_id=_representative_trial(baseline),
-        candidate_trial_id=_representative_trial(candidate),
+        baseline_trial_id=representative_trial(baseline),
+        candidate_trial_id=representative_trial(candidate),
     )
 
 
@@ -147,6 +147,18 @@ def _metric_diff(
     )
 
 
+def match_cases(
+    baseline: RunSummary, candidate: RunSummary
+) -> list[tuple[CaseSummary, CaseSummary]]:
+    baseline_cases = {case.case_external_id: case for case in baseline.cases}
+    candidate_cases = {case.case_external_id: case for case in candidate.cases}
+    matched = sorted(baseline_cases.keys() & candidate_cases.keys())
+    if not matched:
+        raise ValidationError("Baseline and candidate do not overlap by case external ID")
+
+    return [(baseline_cases[key], candidate_cases[key]) for key in matched]
+
+
 def compute_run_diff(
     baseline: RunSummary,
     candidate: RunSummary,
@@ -157,13 +169,9 @@ def compute_run_diff(
 ) -> RunDiffReport:
     if baseline.pass_mode != candidate.pass_mode:
         raise ValidationError("Baseline and candidate must use the same pass mode")
-    baseline_cases = {case.case_external_id: case for case in baseline.cases}
-    candidate_cases = {case.case_external_id: case for case in candidate.cases}
-    matched = sorted(baseline_cases.keys() & candidate_cases.keys())
-    if not matched:
-        raise ValidationError("Baseline and candidate do not overlap by case external ID")
-
-    pairs = [(baseline_cases[key], candidate_cases[key]) for key in matched]
+    pairs = match_cases(baseline, candidate)
+    baseline_ids = {case.case_external_id for case in baseline.cases}
+    candidate_ids = {case.case_external_id for case in candidate.cases}
     effective_k = min(min(base.total_trials, cand.total_trials) for base, cand in pairs)
     k = str(effective_k)
     cases = sorted((_case_diff(base, cand) for base, cand in pairs), key=_case_sort_key)
@@ -181,12 +189,12 @@ def compute_run_diff(
         candidate_label=f"{candidate.agent_name}@{candidate.agent_version} ({candidate.run_name})",
         pass_mode=candidate.pass_mode,
         effective_k=effective_k,
-        matched_case_count=len(matched),
-        baseline_only_cases=sorted(baseline_cases.keys() - candidate_cases.keys()),
-        candidate_only_cases=sorted(candidate_cases.keys() - baseline_cases.keys()),
+        matched_case_count=len(pairs),
+        baseline_only_cases=sorted(baseline_ids - candidate_ids),
+        candidate_only_cases=sorted(candidate_ids - baseline_ids),
         baseline_is_complete=baseline.is_complete,
         candidate_is_complete=candidate.is_complete,
-        low_sample_warning=len(matched) < 5,
+        low_sample_warning=len(pairs) < 5,
         bootstrap_samples=bootstrap_samples,
         confidence=confidence,
         seed=seed,

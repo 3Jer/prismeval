@@ -10,10 +10,12 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from prismeval.analytics.badcases import BadcaseService
 from prismeval.analytics.service import AnalyticsService
 from prismeval.config import Settings
 from prismeval.db.engine import probe_database
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
+from prismeval.grader.pairwise import PairwiseJudgeService
 from prismeval.grader.pipeline import DefaultGraderPipeline
 from prismeval.grader.query import GradeQueryService
 from prismeval.scheduler.events import RunEventBus
@@ -125,3 +127,15 @@ def get_grader_pipeline(request: Request) -> DefaultGraderPipeline:
 
 GradeQuery = Annotated[GradeQueryService, Depends(get_grade_query_service)]
 GraderPipelineDep = Annotated[DefaultGraderPipeline, Depends(get_grader_pipeline)]
+
+
+def get_badcases(session: Session) -> BadcaseService:
+    return BadcaseService(session)
+
+
+def get_pairwise_judge(settings: AppSettings, pipeline: GraderPipelineDep) -> PairwiseJudgeService:
+    return PairwiseJudgeService(settings, pipeline.load_context)
+
+
+Badcases = Annotated[BadcaseService, Depends(get_badcases)]
+PairwiseJudge = Annotated[PairwiseJudgeService, Depends(get_pairwise_judge)]

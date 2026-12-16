@@ -4,7 +4,7 @@ export interface JsonObject { [key: string]: JsonValue }
 
 export const runStatuses = ["pending", "running", "completed", "failed", "cancelled"] as const;
 export const trialStatuses = ["pending", "running", "grading", "succeeded", "failed", "timeout", "cancelled"] as const;
-export const runnerTypes = ["mock", "harbor", "protocol"] as const;
+export const runnerTypes = ["mock", "harbor"] as const;
 export const spanTypes = ["trial", "turn", "llm_call", "tool_call", "compact_event", "subagent", "verifier"] as const;
 export const gradeDimensions = ["outcome", "trajectory", "safety", "efficiency"] as const;
 export const caseDiffStatuses = ["regression", "improvement", "unchanged_fail", "unchanged_pass"] as const;

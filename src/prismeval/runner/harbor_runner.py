@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import shutil
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -30,7 +32,7 @@ from harbor.trial.hooks import TrialEvent, TrialHookEvent
 from harbor.trial.multi_step import MultiStepTrial
 from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.trial import Trial
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from prismeval.config import Settings, get_settings
 from prismeval.errors import ExecutionTimeoutError, FatalExecutionError, RetryableExecutionError
@@ -76,9 +78,19 @@ class HarborAgentSpec(BaseModel):
     model_name: str | None = None
     base_url: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    env_from_host: list[str] = Field(default_factory=list)
     kwargs: dict[str, Any] = Field(default_factory=dict)
     override_timeout_sec: float | None = Field(default=None, gt=0)
     override_setup_timeout_sec: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_env(self) -> HarborAgentSpec:
+        for name in self.env_from_host:
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name):
+                raise FatalExecutionError("Invalid env_from_host variable name")
+            if name in self.env:
+                raise FatalExecutionError("Duplicate variable in env and env_from_host")
+        return self
 
 
 class HarborEnvironmentSpec(BaseModel):
@@ -166,17 +178,58 @@ def _build_agent_config(spec: HarborAgentSpec, request: TrialExecutionRequest) -
             raise FatalExecutionError("TreeJCode does not support Harbor base_url overrides")
         kwargs.setdefault("agent_version", request.agent_version)
 
+    env = dict(spec.env)
+    for name_from_host in spec.env_from_host:
+        value = os.environ.get(name_from_host)
+        if not value:
+            raise FatalExecutionError(
+                f"Missing required host environment variable: {name_from_host}"
+            )
+        env[name_from_host] = value
+
     return TrialAgentConfig(
         name=None if import_path else name,
         import_path=import_path,
         model_name=spec.model_name,
         base_url=spec.base_url,
-        env=spec.env,
+        env=env,
         kwargs=kwargs,
         # This limits the agent phase. WorkerPool owns the end-to-end deadline.
         override_timeout_sec=spec.override_timeout_sec or float(request.timeout_seconds),
         override_setup_timeout_sec=spec.override_setup_timeout_sec,
     )
+
+
+def _agent_options(defaults: dict[str, Any]) -> dict[str, Any]:
+    options = _section_options(
+        defaults, "agent", {key: key for key in HarborAgentSpec.model_fields}
+    )
+    for key in ("env", "kwargs"):
+        if f"agent_{key}" in defaults and key not in options:
+            options[key] = defaults[f"agent_{key}"]
+    return options
+
+
+def validate_agent_config(config: dict[str, Any]) -> None:
+    """Validate the snapshot before persistence without resolving any host values."""
+    try:
+        HarborAgentSpec.model_validate(_agent_options(_section(config, "harbor")))
+    except ValidationError:
+        raise FatalExecutionError("Invalid Harbor agent configuration") from None
+
+    def check_fields(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if key.upper().endswith(
+                    ("API_KEY", "APIKEY", "ACCESS_TOKEN", "PASSWORD", "SECRET")
+                ):
+                    raise FatalExecutionError("Use env_from_host for credentials")
+                check_fields(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                check_fields(value)
+
+    check_fields(config)
 
 
 async def _build_trial_config(
@@ -188,18 +241,13 @@ async def _build_trial_config(
     environment_keys = {key: key for key in HarborEnvironmentSpec.model_fields} | {
         "env": "environment_env"
     }
-    agent_keys = {key: key for key in HarborAgentSpec.model_fields}
 
     try:
         task = HarborTaskSpec.model_validate(
             _section_options(defaults, "task", task_keys)
             | _section_options(overrides, "task", task_keys)
         )
-        agent_defaults = _section_options(defaults, "agent", agent_keys)
-        for key in ("env", "kwargs"):
-            if f"agent_{key}" in defaults and key not in agent_defaults:
-                agent_defaults[key] = defaults[f"agent_{key}"]
-        agent = HarborAgentSpec.model_validate(agent_defaults)
+        agent = HarborAgentSpec.model_validate(_agent_options(defaults))
         environment = HarborEnvironmentSpec.model_validate(
             _section_options(defaults, "environment", environment_keys)
             | _section_options(overrides, "environment", environment_keys)
@@ -338,8 +386,44 @@ async def _read_result_file(trial_dir: Path, subdir: str, filename: str) -> byte
         return None
 
 
+class _HostRedactor:
+    def __init__(self, values: list[str]) -> None:
+        self.values = sorted(set(values), key=len, reverse=True)
+
+    def text(self, text: str) -> str:
+        for value in self.values:
+            text = text.replace(value, "[REDACTED]")
+        return text
+
+    def data(self, obj: Any) -> Any:
+        if not self.values:
+            return obj
+        if isinstance(obj, str):
+            return self.text(obj)
+        if isinstance(obj, dict):
+            return {self.text(key): self.data(value) for key, value in obj.items()}
+        if isinstance(obj, list):
+            return [self.data(value) for value in obj]
+        return obj
+
+    def events(self, raw: bytes) -> bytes:
+        if not self.values:
+            return raw
+        output = []
+        for line in raw.splitlines():
+            try:
+                output.append(json.dumps(self.data(json.loads(line))).encode())
+            except ValueError:
+                output.append(self.text(line.decode("utf-8", errors="replace")).encode())
+        return b"\n".join(output) + b"\n"
+
+
 async def _archive_trajectory(
-    trial_dir: Path, artifact_store: ArtifactStore, key: str, refs: dict[str, str]
+    trial_dir: Path,
+    artifact_store: ArtifactStore,
+    key: str,
+    refs: dict[str, str],
+    redact: _HostRedactor,
 ) -> tuple[int, str | None]:
     data = await _read_result_file(trial_dir, "agent", "trajectory.json")
     if data is None:
@@ -351,6 +435,7 @@ async def _archive_trajectory(
         logger.debug("Invalid Harbor trajectory JSON in %s", trial_dir, exc_info=True)
         return 0, None
 
+    trajectory = await asyncio.to_thread(redact.data, trajectory)
     refs["atif"] = await artifact_store.put_json(key, trajectory)
     if not isinstance(trajectory, dict):
         return 1, None
@@ -375,6 +460,7 @@ async def _archive_verifier(
     artifact_store: ArtifactStore,
     key: str,
     refs: dict[str, str],
+    redact: _HostRedactor,
 ) -> VerifierArtifact | None:
     stdout = await _read_result_file(trial_dir, "verifier", "test-stdout.txt")
     stderr = await _read_result_file(trial_dir, "verifier", "test-stderr.txt")
@@ -384,11 +470,15 @@ async def _archive_verifier(
     rewards = result.verifier_result.rewards if result.verifier_result is not None else None
     primary_reward = rewards.get("reward", next(iter(rewards.values()))) if rewards else None
     verifier = VerifierArtifact(
-        rewards=rewards,
+        rewards=redact.data(rewards),
         primary_reward=primary_reward,
         reward_valid=result.reward_valid,
-        stdout=stdout.decode("utf-8", errors="replace") if stdout is not None else None,
-        stderr=stderr.decode("utf-8", errors="replace") if stderr is not None else None,
+        stdout=redact.text(stdout.decode("utf-8", errors="replace"))
+        if stdout is not None
+        else None,
+        stderr=redact.text(stderr.decode("utf-8", errors="replace"))
+        if stderr is not None
+        else None,
     )
     refs["verifier"] = await artifact_store.put_json(key, verifier.model_dump(mode="json"))
     return verifier
@@ -403,26 +493,37 @@ async def _archive_execution(
     artifact_store: ArtifactStore,
     keys: AttemptArtifactKeys,
     *,
+    redact: _HostRedactor,
     cancelled: bool = False,
 ) -> RunnerResult:
     refs: dict[str, str] = {}
-    turn_count, summary = await _archive_trajectory(trial_dir, artifact_store, keys.atif_json, refs)
+    turn_count, summary = await _archive_trajectory(
+        trial_dir, artifact_store, keys.atif_json, refs, redact
+    )
     events = await _read_result_file(trial_dir, "agent", "events.jsonl")
     if events is not None:
-        refs["events"] = await artifact_store.put_bytes(keys.events_jsonl, events)
-    verifier = await _archive_verifier(trial_dir, result, artifact_store, keys.verifier_json, refs)
+        refs["events"] = await artifact_store.put_bytes(
+            keys.events_jsonl, await asyncio.to_thread(redact.events, events)
+        )
+    verifier = await _archive_verifier(
+        trial_dir, result, artifact_store, keys.verifier_json, refs, redact
+    )
     if patch:
-        refs["patch"] = await artifact_store.put_bytes(keys.patch_diff, patch.encode("utf-8"))
+        refs["patch"] = await artifact_store.put_bytes(
+            keys.patch_diff, redact.text(patch).encode("utf-8")
+        )
     harbor_result = await asyncio.to_thread(result.model_dump, mode="json")
-    refs["harbor_result"] = await artifact_store.put_json(keys.harbor_result_json, harbor_result)
+    refs["harbor_result"] = await artifact_store.put_json(
+        keys.harbor_result_json, await asyncio.to_thread(redact.data, harbor_result)
+    )
 
     input_tokens, cache_tokens, output_tokens, cost_usd = result.compute_token_cost_totals()
     exception_info = result.exception_info
     error_type = "CancelledError" if cancelled else None
     error_message = None
     if exception_info is not None:
-        error_type = exception_info.exception_type
-        error_message = exception_info.exception_message
+        error_type = redact.text(exception_info.exception_type)
+        error_message = redact.text(exception_info.exception_message)
     runner_result = RunnerResult(
         exit_code=int(error_type is not None),
         duration_ms=duration_ms,
@@ -548,6 +649,8 @@ class HarborRunner:
         trial_dir = work_root / trial_name
         keys = AttemptArtifactKeys.for_attempt(request.artifact_prefix, request.attempt)
         config = await _build_trial_config(request, trial_name, work_root)
+        names = _agent_options(_section(request.agent_config, "harbor")).get("env_from_host", [])
+        redact = _HostRedactor([config.agent.env[name] for name in names])
         patch: str | None = None
         log_context = {
             "run_id": str(request.run_id),
@@ -570,10 +673,14 @@ class HarborRunner:
             )
             try:
                 trial = await self._trial_factory(config, request.trial_id)
+                # Harbor copied extra_env into the agent during create(). Its config
+                # is serialized when run() starts, so remove runtime-only entries now.
+                for name in names:
+                    config.agent.env.pop(name, None)
             except (ExecutionTimeoutError, FatalExecutionError, RetryableExecutionError):
                 raise
             except Exception as exc:
-                raise _harbor_error(type(exc).__name__, str(exc)) from exc
+                raise _harbor_error(type(exc).__name__, redact.text(str(exc))) from None
 
             if isinstance(trial, MultiStepTrial) or getattr(
                 getattr(trial, "task", None), "has_steps", False
@@ -584,7 +691,9 @@ class HarborRunner:
                         await asyncio.to_thread(close_logger)
                     except Exception:
                         logger.debug(
-                            "Could not close Harbor trial logger", extra=log_context, exc_info=True
+                            "Could not close Harbor trial logger",
+                            extra=log_context,
+                            exc_info=not names,
                         )
                 raise FatalExecutionError(_MULTISTEP_UNSUPPORTED)
 
@@ -600,7 +709,9 @@ class HarborRunner:
                         patch = result.stdout
                 except Exception:
                     logger.debug(
-                        "Could not capture Harbor workspace diff", extra=log_context, exc_info=True
+                        "Could not capture Harbor workspace diff",
+                        extra=log_context,
+                        exc_info=not names,
                     )
 
             if self._capture_git_diff:
@@ -615,6 +726,7 @@ class HarborRunner:
                     patch,
                     artifact_store,
                     keys,
+                    redact=redact,
                     cancelled=cancelled,
                 )
 
@@ -639,22 +751,31 @@ class HarborRunner:
                         logger.warning(
                             "Could not archive cancelled Harbor trial",
                             extra=log_context,
-                            exc_info=True,
+                            exc_info=not names,
                         )
                 raise
 
+        except Exception as exc:
+            if names:
+                message = redact.text(str(exc))
+                if isinstance(
+                    exc, (ExecutionTimeoutError, RetryableExecutionError, FatalExecutionError)
+                ):
+                    raise type(exc)(message) from None
+                raise _harbor_error(type(exc).__name__, message) from None
+            raise
         finally:
             await asyncio.to_thread(shutil.rmtree, work_root, ignore_errors=True)
 
         exception_info = result.exception_info
         if exception_info is not None:
-            error_type = exception_info.exception_type
+            error_type = redact.text(exception_info.exception_type)
             if (
                 error_type in _TIMEOUT_ERRORS
                 or error_type in _RETRYABLE_ERRORS
                 or not result.reward_valid
             ):
-                raise _harbor_error(error_type, exception_info.exception_message)
+                raise _harbor_error(error_type, redact.text(exception_info.exception_message))
         return runner_result
 
     async def cleanup(

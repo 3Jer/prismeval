@@ -26,41 +26,9 @@ from prismeval.storage.local import LocalArtifactStore
 
 pytestmark = [pytest.mark.integration, pytest.mark.docker]
 
-_SMOKE = Path(__file__).resolve().parents[2] / "benchmarks" / "smoke"
+_ROOT = Path(__file__).resolve().parents[2]
+_TASKS = _ROOT / "benchmarks/coding-bench/tasks"
 _PROJECT_LABEL = "com.docker.compose.project"
-_TREEJCODE_STUB = '''#!/usr/bin/env python3
-import argparse
-import json
-from pathlib import Path
-
-parser = argparse.ArgumentParser()
-parser.add_argument("command", choices=["run"])
-parser.add_argument("--prompt-file", type=Path, required=True)
-parser.add_argument("--output-jsonl", type=Path, required=True)
-parser.add_argument("--cwd", type=Path, required=True)
-args = parser.parse_args()
-assert "multiply" in args.prompt_file.read_text()
-calculator = args.cwd / "calculator.py"
-contents = calculator.read_text().replace("left + right", "left * right")
-calculator.write_text(contents.replace("    return left / right", """    if right == 0:
-        return None
-    return left / right"""))
-events = [
-    {"type": "turn_start", "turn": 1},
-    {"type": "llm_response", "turn": 1, "model": "stub", "message": "Update calculator",
-     "tool_calls": [{"id": "edit-1", "name": "edit", "arguments": {"file": "calculator.py"}}],
-     "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 2}},
-    {"type": "tool_result", "turn": 1, "tool_call_id": "edit-1", "tool_name": "edit",
-     "content": "Updated calculator", "is_error": False},
-    {"type": "turn_start", "turn": 2},
-    {"type": "llm_response", "turn": 2, "model": "stub", "message": "Fixed the calculator",
-     "usage": {"input_tokens": 5, "output_tokens": 2}},
-    {"type": "final", "message": "Fixed the calculator"},
-]
-with args.output_jsonl.open("w") as destination:
-    for event in events:
-        print(json.dumps(event), file=destination)
-'''
 
 
 async def _docker(*args: str) -> str:
@@ -94,7 +62,7 @@ async def _create_dataset(client: AsyncClient) -> tuple[str, dict[str, str]]:
     assert response.status_code == 201, response.text
     dataset_id = response.json()["id"]
     cases = {}
-    for task in sorted(_SMOKE.iterdir()):
+    for task in sorted(_TASKS.iterdir()):
         if not (task / "task.toml").is_file():
             continue
         response = await client.post(
@@ -108,7 +76,7 @@ async def _create_dataset(client: AsyncClient) -> tuple[str, dict[str, str]]:
         )
         assert response.status_code == 201, response.text
         cases[task.name] = response.json()["id"]
-    assert len(cases) == 3
+    assert len(cases) == 6
     return dataset_id, cases
 
 
@@ -195,44 +163,42 @@ async def test_harbor_smoke_trials(
     engine: AsyncEngine,
     watch_docker_projects: Callable[[UUID], None],
     harbor_worker: LocalArtifactStore,
-    tmp_path: Path,
 ) -> None:
     dataset_id, cases = await _create_dataset(client)
     oracle = await _run_and_wait(
         client, engine, watch_docker_projects, dataset_id=dataset_id, agent="oracle"
     )
-    assert len(oracle) == 3
+    assert len(oracle) == 6
     for trial in oracle:
         keys = await _assert_reward(harbor_worker, trial, 1.0)
         assert b"diff --git" in await harbor_worker.get_bytes(keys.patch_diff)
 
-    calculator_id = cases["fix-calculator"]
+    limiter_id = cases["fix-rate-limiter"]
     [nop] = await _run_and_wait(
         client,
         engine,
         watch_docker_projects,
         dataset_id=dataset_id,
         agent="nop",
-        case_id=calculator_id,
+        case_id=limiter_id,
     )
     await _assert_reward(harbor_worker, nop, 0.0)
 
-    stub = tmp_path / "treejcode-stub"
-    stub.write_text(_TREEJCODE_STUB, encoding="utf-8")
+    stub = _ROOT / "tests/fixtures/treejcode_stub.py"
     [treejcode] = await _run_and_wait(
         client,
         engine,
         watch_docker_projects,
         dataset_id=dataset_id,
         agent="treejcode",
-        case_id=calculator_id,
+        case_id=limiter_id,
         harbor={"agent": {"kwargs": {"upload_cli_path": str(stub)}}},
     )
     keys = await _assert_reward(harbor_worker, treejcode, 1.0)
     atif = await harbor_worker.get_json(keys.atif_json)
     assert atif["schema_version"] == "ATIF-v1.8"
     assert atif["steps"][1]["observation"]["results"][0]["source_call_id"] == "edit-1"
-    assert atif["final_metrics"]["total_prompt_tokens"] == 15
+    assert atif["final_metrics"]["total_prompt_tokens"] == 2000
     assert b"diff --git" in await harbor_worker.get_bytes(keys.patch_diff)
     assert len(await harbor_worker.read_jsonl(keys.events_jsonl)) == 6
 
@@ -250,7 +216,7 @@ async def test_harbor_agent_timeout_cleans_resources(
         watch_docker_projects,
         dataset_id=dataset_id,
         agent="treejcode",
-        case_id=cases["fix-calculator"],
+        case_id=cases["fix-rate-limiter"],
         harbor={
             "agent": {"override_timeout_sec": 0.2, "kwargs": {"command_template": "sleep 120"}}
         },

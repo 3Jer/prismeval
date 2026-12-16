@@ -6,7 +6,6 @@ from enum import StrEnum
 class RunnerType(StrEnum):
     MOCK = "mock"
     HARBOR = "harbor"
-    PROTOCOL = "protocol"
 
 
 class EvalRunStatus(StrEnum):

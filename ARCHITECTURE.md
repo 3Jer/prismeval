@@ -24,7 +24,7 @@
 | **异步调度与状态机** | **自研 `asyncio` Worker Pool + MySQL 8.4 (InnoDB) 状态机 + Redis** | 砍掉过重的 `Temporal` 与老旧 `Celery`（慎用 `Taskiq`）。亲手实现 `MySQL FOR UPDATE SKIP LOCKED` 队列抢占、有限状态机（FSM）、心跳租约（Lease）防僵尸任务、断点续跑、Redis Lua 令牌桶限流（RPM/TPM）+ Pub/Sub 推 SSE，面试最能深挖底层后端功底 |
 | **关系型数据库** | `MySQL 8.4 (InnoDB)` + `SQLAlchemy 2.0 (async)` + `aiomysql` + `Alembic` | 存储题库、Run/Trial 状态机、Span 索引、评分与聚合统计 |
 | **冷数据大对象存储** | **抽象 `ArtifactStore` 接口**（7 天默认 **LocalFS JSONL**，预留 S3 兼容实现如 RustFS / SeaweedFS / 云 OSS） | 规避已停更的 MinIO CE，减少常驻组件运维负担，同时保持代码层 S3 兼容与冷热分离 |
-| **沙箱与执行底座** | 集成 **`Harbor` (`harbor-framework/harbor`)** 作为**执行后端**（以依赖库形式引入，**不 fork、不改源码**）+ `Docker` | `Harbor` 专精「安全地跑一次」：容器沙箱、Terminal-Bench / SWE-bench 生态、verifier 打分、ATIF 轨迹；PrismEval 只通过其官方扩展点（自定义 `BaseAgent`、单 Trial 执行接口）接入，把精力集中在其上层的平台能力（详见 §3.1 职责边界）；同时抽象 `ProtocolRunner` 兼容通用 HTTP/OpenAI/MCP Agent，不局限在 Coding 场景。如需修改 Harbor，走上游 PR |
+| **沙箱与执行底座** | 集成 **`Harbor` (`harbor-framework/harbor`)** 作为**执行后端**（以依赖库形式引入，**不 fork、不改源码**）+ `Docker` | `Harbor` 专精「安全地跑一次」：容器沙箱、Terminal-Bench / SWE-bench 生态、verifier 打分、ATIF 轨迹；PrismEval 只通过其官方扩展点（自定义 `BaseAgent`、单 Trial 执行接口）接入，把精力集中在其上层的平台能力（详见 §3.1 职责边界）。如需修改 Harbor，走上游 PR |
 | **可观测标准** | 对齐 **OpenTelemetry GenAI** 语义规范（轻量自采，不上重型 Collector） | 工业标准 Trace 树结构，兼顾规范性与轻量落地 |
 | **轻量前端看板** | `React + Vite + Tailwind` | 仅做 3 个高价值页面（任务控制台、Trace 时间轴、A/B Diff 报告），演示质感远胜 Streamlit |
 | **本地编排与质量** | `Docker Compose`（仅拉 `MySQL + Redis`）+ `pytest` + `GitHub Actions` | 秒级启动，附带 CI 回归门禁示例 |
@@ -47,7 +47,7 @@ Layer 5｜多维评分与归因层（Grader & Attribution）             [M07, M
 ──────────────────────────────────────────────────────────────────────────────────────────
 Layer 4｜轨迹可观测与冷热存储层（Tracer & ArtifactStore）     [M06]
         OTel GenAI Span 树: Run → Trial → Turn → LLMCall / ToolCall / CompactEvent / SubAgent
-        （由 Harbor ATIF 轨迹 / TreeJCode 事件流 / ProtocolRunner 记录转换而来，不重复解析原始日志）
+        （由 Harbor ATIF 轨迹 / TreeJCode 事件流转换而来，不重复解析原始日志）
         热数据(指标/Token/耗时/Cache 命中率) → MySQL 8.4 (InnoDB)
         冷数据(大段 Prompt / Tool Output / Git Patch) → ArtifactStore(JSONL)
 ──────────────────────────────────────────────────────────────────────────────────────────
@@ -55,7 +55,7 @@ Layer 3｜沙箱与被测体适配层（Runner & Sandbox）               [M04, 
         统一 AgentRunner 协议接口：
         ├── HarborRunner（以 Harbor 为执行后端：Docker 隔离沙箱 + SWE-bench / Terminal-Bench；
         │                  TreeJCode 以 Harbor 自定义 BaseAgent 形式接入）
-        └── ProtocolRunner（通用 HTTP / OpenAI / MCP 多轮工具 Agent）
+        └── MockRunner（只用于单测与调度容错验证）
 ──────────────────────────────────────────────────────────────────────────────────────────
 Layer 2｜异步调度与状态机引擎（Scheduler & Control Plane）    [M02, M03] ★ 后端核心
         EvalRun 扇出 M×K Trial · MySQL FOR UPDATE SKIP LOCKED 抢占 · Trial FSM
@@ -71,13 +71,13 @@ Layer 1｜基础设施与领域模型层（Foundation & Domain）          [M01]
 
 | 维度 | Harbor（执行层，直接复用） | PrismEval（平台层，自研核心） |
 | :--- | :--- | :--- |
-| **运行形态** | CLI 驱动的单次 Job 批量执行，进程内并发（`--n-concurrent`） | 常驻服务 + 可水平扩展的多 Worker，API / CLI / CI 多入口提交 |
-| **调度与容错** | 单进程内调度 Trial | MySQL 持久化 Trial FSM、`SKIP LOCKED` 跨进程抢占、心跳租约 + Fencing 防僵尸写入、崩溃后幂等续跑（已完成 Trial 绝不重跑） |
+| **运行形态** | 单机 Job 并发、目录续跑及本地持久化（`--n-concurrent`） | 常驻服务 + 可水平扩展的多 Worker，API / CLI / CI 多入口提交 |
+| **调度与容错** | 单单机进程内调度 Trial | MySQL 持久化 Trial FSM、`SKIP LOCKED` 跨进程抢占、心跳租约 + Fencing 防僵尸写入、崩溃后幂等续跑（已完成 Trial 绝不重跑） |
 | **资源治理** | 并发数单参数控制 | 全局 Redis Lua 令牌桶（RPM/TPM），多个实验共享同一 API Key 配额；沙箱并发池 |
 | **评分** | verifier 产出 reward（结果维度） | 复用其 reward 作为 `outcome`，补齐 `trajectory / safety / efficiency` 三维 + 失败根因归因 + LLM-as-a-Judge |
 | **轨迹** | ATIF 原始轨迹记录 | ATIF → OTel GenAI Span 树入库，冷热分离、可查询、可回放 |
 | **结果分析** | 单次 Job 的结果汇总 | 跨版本 A/B Diff、Pass@k / Pass^k、显著性检验（Bootstrap CI）、Regression 预警、CI 门禁 |
-| **被测对象** | 容器内 CLI Agent | 另有 `ProtocolRunner` 覆盖 HTTP / OpenAI / MCP 等非 Coding Agent |
+| **被测对象** | 容器内 CLI Agent | TreeJCode headless CLI 与 coding-bench 容器任务 |
 
 **接入约束**：
 1. Harbor 作为 `uv` 依赖引入，锁定版本；PrismEval 代码中仅 `runner/harbor_runner.py` 与 `runner/treejcode_agent.py` 直接 import Harbor，其余模块只依赖 `AgentRunner` 抽象。
@@ -85,15 +85,22 @@ Layer 1｜基础设施与领域模型层（Foundation & Domain）          [M01]
 3. 复用优先：轨迹读 ATIF、结果读 verifier reward，不重复造轮子。
 4. 需要改 Harbor 的地方（bug / 缺失 hook）一律提上游 PR，本地不维护 patch。
 
-> [!IMPORTANT]
-> 左列 Harbor 能力基于公开资料整理，**开工前需读源码核实**（见 §7 第 4 条），尤其是 Job 是否已支持断点续跑、结果持久化方式、单 Trial 执行的编程接口，避免差异点表述失实。
+上游能力与调用时序见 [Harbor 0.28.0 审计记录](docs/harbor-audit.md)。
+
+### 3.2 Day 9 真实评测与回归闭环
+
+1. **L1** 迁移 `0002` 清除停用执行方式的 Run 和级联数据，收紧 CHECK 为 `mock`、`harbor`。降级只能恢复约束。无新表，Day 8 隔离级别和 L2 租约机制不变。
+2. **L3** Worker 从宿主环境解析 `env_from_host`，只在执行时向容器传值。TreeJCode 从离线 wheelhouse 安装，生成 headless JSONL。密钥不进入 Run 快照、日志或归档。部署步骤见 [README](README.md)。
+3. **L4** LLM 耗时依次取 `step.latency_ms`、`step.extra.latency_ms`、同轮事件耗时，零值有效。工具耗时按调用 ID 从观察结果的 `extra` 读取。缓存写入通过 `metrics.extra.cache_write_tokens` 传给 Span。
+4. **L6** 复用评分归因，按主失败标签聚合证据。沉淀时把来源写入 `cases.input_payload._badcase_source`，用两个唯一键和事务保存点处理并发创建。重复请求保留首次写入的 Case。
+5. **L6 → L5** Diff 和 Pairwise 共享 external_id 配对与代表 Trial 选择。Judge 经 GradeContext 和 ArtifactStore 读取证据，脱敏后交换 A/B 顺序独立评判。汇总保留不一致样本，净胜率的分母为全部配对题。
 
 ---
 
 ## 4. 核心领域模型与状态机概览
 
-### 4.1 六张核心数据表（Day 1 细化落库）
-- `datasets`：题库元数据与版本（如 `terminal-bench-subset@v1`、`treejcode-security-redteam@v1`）。
+### 4.1 六张核心数据表（Day 9 沿用）
+- `datasets`：题库元数据与版本（如 `coding-bench:v1`、`coding-regression:v1`）。
 - `cases`：单道评测题（任务描述、沙箱配置/镜像或初始仓库、隐藏验证脚本/断言规则、标签）。
 - `eval_runs`：一次评测实验（关联 dataset、目标 Agent 配置快照如 `TreeJCode v1/v2` + 模型参数 + `k` 采样次数、汇总状态）。
 - `trials`：最小调度与执行单元（对应 `1 Case × 第 i 次采样`，承载 FSM 状态、Worker 租约 `lease_owner / lease_expires_at`、重试次数、汇总耗时/Token/成本、产物指针 `artifact_prefix`）。
@@ -126,13 +133,13 @@ PENDING ──(Worker SKIP LOCKED 抢占)──▶ RUNNING ──(执行完成)�
 │   ├── db/                       # SQLAlchemy 模型、Session、Repository
 │   ├── storage/                  # ArtifactStore 抽象 + LocalFS (预留 S3)
 │   ├── scheduler/                # Worker Pool、FSM、SKIP LOCKED、Lease、Redis 限流
-│   ├── runner/                   # AgentRunner 接口、harbor_runner（Harbor 执行后端）、treejcode_agent（Harbor BaseAgent）、ProtocolRunner
+│   ├── runner/                   # AgentRunner 接口、harbor_runner（Harbor 执行后端）、treejcode_agent（Harbor BaseAgent）
 │   ├── tracer/                   # OTel GenAI Span 解析与冷热写入
 │   ├── grader/                   # 插件化评分管道（确定性 / 轨迹 / 安全红队 / LLM Judge + 归因）
 │   ├── analytics/                # Pass@k / Pass^k、A/B Diff、Regression 检测
 │   └── cli.py                    # CLI 入口与 CI 门禁命令
 ├── web/                          # 轻量前端（React + Vite + Tailwind，3 个核心页）
-├── benchmarks/                   # 精选评测集与 TreeJCode 专项红队/长上下文题
+├── benchmarks/                   # coding-bench 单步 Harbor 任务
 └── tests/                        # pytest 单元与集成测试
 ```
 
@@ -144,7 +151,7 @@ PENDING ──(Worker SKIP LOCKED 抢占)──▶ RUNNING ──(执行完成)�
 | :--- | :--- | :--- | :--- |
 | **Day 1** | L1: M01 | `Docker Compose`（MySQL+Redis）、`uv` + `FastAPI` 骨架、6 张核心表与 Alembic 迁移、`ArtifactStore`（LocalFS）、Dataset/Case/EvalRun CRUD | `pytest` 跑通建题库并创建 `EvalRun`，自动扇出 `M×K` 条 `PENDING` Trial |
 | **Day 2** | L2: M02–M03 | `asyncio` Worker Pool + MySQL `SKIP LOCKED` + Trial FSM + 租约心跳与僵尸回收 + 断点续跑 + Redis Lua 令牌桶限流 + SSE 进度流 | Mock Runner 并发跑 30 个 Trial，中途 `kill -9` Worker 重启后零重复续跑，SSE 实时刷新 |
-| **Day 3** | L3: M04–M05 | 统一 `AgentRunner` 接口；`HarborRunner` 调用 Harbor 单 Trial 执行接口（并发由 PrismEval 调度层控制，补超时/清场）；TreeJCode 实现为 Harbor 自定义 `BaseAgent`；`ProtocolRunner` | 一键在隔离容器并发跑通 2~3 道真实编码题，回收 ATIF 轨迹、verifier reward 与 Diff 且无残留容器 |
+| **Day 3** | L3: M04–M05 | 统一 `AgentRunner` 接口；`HarborRunner` 调用 Harbor 单 Trial 执行接口（并发由 PrismEval 调度层控制，补超时/清场）；TreeJCode 实现为 Harbor 自定义 `BaseAgent` | 一键在隔离容器并发跑通 2~3 道真实编码题，回收 ATIF 轨迹、verifier reward 与 Diff 且无残留容器 |
 | **Day 4** | L4: M06 | 将 Harbor ATIF 轨迹 / TreeJCode 事件流转换为对齐 OTel GenAI 语义的嵌套 Span 树；Token/耗时/Prompt Cache 命中率进 MySQL；大 Payload 落 `ArtifactStore` | API 可查任意 Trial 完整嵌套 Trace 树，大段 Prompt/Tool 输出按需懒加载 |
 | **Day 5** | L5: M07–M08 | 插件化 Grader：复用 Harbor verifier reward 作为 outcome + 安全红线断言 + 轨迹效率/死循环规则 + LLM-as-a-Judge（Rubric）+ 失败根因自动标签 | Trial 跑完自动进入 `GRADING`，落库四维分数与根因标签（如 `ToolArgError` / `SafetyViolation`） |
 | **Day 6** | L6: M09–M10 | `Pass@k / Pass^k` 统计、A/B Run Diff（标红 Regression 退化题与成本变化）、CLI 门禁命令；React+Vite 3 页极简看板 | 前端端到端跑通「发起评测 → 看实时进度 → 回放 Trace 时间轴 → 看 A/B Diff」 |
@@ -154,12 +161,11 @@ PENDING ──(Worker SKIP LOCKED 抢占)──▶ RUNNING ──(执行完成)�
 
 ---
 
-## 7. 开工前待拍板清单（新头脑风暴对话优先确认）
+## 7. 冲刺后的验收边界
 
-1. **TreeJCode 当前形态**：实现语言是什么？是否已具备非交互 headless CLI 模式（如 `treejcode run --prompt ... --output-jsonl ...`）以及事件流输出格式？
-2. **WSL 环境资源**：Docker 在 WSL 内是否正常运行，宿主机可用内存决定本地 Harbor 默认最大并发容器数（建议 2~4）。
-3. **重点写进简历的 2 组 A/B 实验**：从「编码通过率 + `Pass^k`」「开启 `ToolSearch` / 优化 Prompt Cache 降本」「安全红队 Indirect Prompt Injection 拦截率」中锁定 2 组作为 Day 7 核心压测数据。
-4. **Harbor 源码核实（半天）**：确认单 Trial 执行的编程接口、`BaseAgent` 接入方式、ATIF 字段结构、verifier reward 输出格式、Job 是否支持断点续跑与结果持久化方式，据此校准 §3.1 职责边界表述。
+- Day 8 统一 MySQL 8.4、UTC 和租约的数据库时钟校验。
+- [Day 9](docs/specs/day9-treejcode-focus-and-eval-loop.md) 聚焦 TreeJCode。主流程使用真实模型与六道容器题，测试桩只服务离线测试。真实报告需记录题集版本、Run ID 和 Agent 配置。
+- 保持三个看板页面。失败聚合、沉淀和双向 Judge 由 API 与 CLI 提供。M11 仍留待后续阶段。
 
 ---
 

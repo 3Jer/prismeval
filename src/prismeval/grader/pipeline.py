@@ -66,7 +66,7 @@ class DefaultGraderPipeline:
         lease_owner: str | None = None,
         expected_status: TrialStatus | None = None,
     ) -> GradeSummary:
-        context = await self._load_context(
+        context = await self.load_context(
             trial_id,
             artifact_prefix=artifact_prefix,
             grader_config=grader_config,
@@ -90,7 +90,7 @@ class DefaultGraderPipeline:
         *,
         grader_config_override: dict[str, Any] | None = None,
     ) -> TrialGradesResult:
-        context = await self._load_context(
+        context = await self.load_context(
             trial_id, grader_config=grader_config_override, regrade=True
         )
         items = await self._grade_items(context)
@@ -111,7 +111,7 @@ class DefaultGraderPipeline:
         self._attribution.apply(items)
         return items
 
-    async def _load_context(
+    async def load_context(
         self,
         trial_id: UUID,
         *,

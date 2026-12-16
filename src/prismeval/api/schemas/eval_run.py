@@ -5,9 +5,11 @@ from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, model_validator
 
 from prismeval.db.enums import EvalRunStatus, RunnerType, TrialStatus
+from prismeval.errors import FatalExecutionError, ValidationError
+from prismeval.runner.harbor_runner import validate_agent_config
 
 from .common import ORMResponse
 from .dataset import Name128, Name256, Version
@@ -27,6 +29,15 @@ class EvalRunCreate(BaseModel):
     timeout_seconds: PositiveInt = 300
     case_ids: list[UUID] | None = None
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_snapshot(self) -> EvalRunCreate:
+        if self.runner_type == RunnerType.HARBOR:
+            try:
+                validate_agent_config(self.agent_config)
+            except FatalExecutionError as exc:
+                raise ValidationError(str(exc)) from None
+        return self
 
 
 class EvalRunResponse(ORMResponse):

@@ -9,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from prismeval.db.models import Case, Dataset, EvalRun, GradeResult, Trial
-from prismeval.errors import NotFoundError
+from prismeval.errors import NotFoundError, ValidationError
 from prismeval.grader.base import GradeRecord
+from prismeval.grader.pairwise import PairwiseDiffReport, PairwiseJudgeService, TrialPair
 
-from .diff import compute_run_diff
+from .diff import compute_run_diff, match_cases, representative_trial
 from .gate import evaluate_gate
 from .metrics import summarize_run_data
 from .schemas import GateConfig, GateResult, PassMode, RunDiffReport, RunSummary
@@ -147,3 +148,29 @@ class AnalyticsService:
             confidence=confidence,
             seed=seed,
         )
+
+    async def pairwise_diff(
+        self,
+        judge: PairwiseJudgeService,
+        baseline_run_id: UUID,
+        candidate_run_id: UUID,
+        *,
+        rubric: str,
+        model: str | None = None,
+        concurrency: int = 4,
+    ) -> PairwiseDiffReport:
+        baseline = await self.get_run_summary(baseline_run_id)
+        candidate = await self.get_run_summary(candidate_run_id)
+        pairs = []
+        for left, right in match_cases(baseline, candidate):
+            a, b = representative_trial(left), representative_trial(right)
+            if a is None or b is None:
+                raise ValidationError("Cannot compare a case without representative trials")
+            pairs.append(
+                TrialPair(
+                    case_external_id=left.case_external_id,
+                    baseline_trial_id=a,
+                    candidate_trial_id=b,
+                )
+            )
+        return await judge.compare(pairs, rubric=rubric, model=model, concurrency=concurrency)

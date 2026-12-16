@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from httpx import AsyncClient, MockTransport, Request, Response
+from httpx import AsyncClient
 from redis.asyncio import Redis
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -24,7 +24,6 @@ from prismeval.errors import (
 )
 from prismeval.runner.base import RunnerResult, TrialExecutionRequest
 from prismeval.runner.mock_runner import MockRunner
-from prismeval.runner.protocol_runner import ProtocolRunner
 from prismeval.runner.registry import RunnerRegistry
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.store import SchedulerStore
@@ -356,8 +355,24 @@ class PartialRunner(MockRunner):
                 "type": "llm_response",
                 "turn": 1,
                 "message": "partial",
+                "tool_calls": [{"id": "1", "name": "lookup", "arguments": {}}],
             },
         )
+        if self.mode == "events":
+            await artifact_store.append_jsonl(
+                f"{key}/events.jsonl",
+                {
+                    "type": "tool_result",
+                    "turn": 1,
+                    "tool_name": "lookup",
+                    "tool_call_id": "1",
+                    "content": "ok",
+                },
+            )
+            await artifact_store.append_jsonl(
+                f"{key}/events.jsonl", {"type": "llm_response", "turn": 2, "message": "done"}
+            )
+            return RunnerResult()
         if self.mode == "timeout":
             raise ExecutionTimeoutError("original timeout")
         if self.mode == "exhausted":
@@ -369,7 +384,7 @@ class PartialRunner(MockRunner):
     ("mode", "status", "error_type", "source"),
     [
         ("mock", "succeeded", None, "fallback"),
-        ("protocol", "succeeded", None, "events"),
+        ("events", "succeeded", None, "events"),
         ("fatal", "failed", "FatalExecutionError", "events"),
         ("timeout", "timeout", "ExecutionTimeout", "events"),
         ("exhausted", "failed", "RetryableExecutionError", "events"),
@@ -395,34 +410,6 @@ async def test_worker_traces(
     registry = RunnerRegistry()
     registry.register("mock", MockRunner() if mode == "mock" else PartialRunner(mode))
 
-    def completions(request: Request) -> Response:
-        import json
-
-        messages = json.loads(request.content)["messages"]
-        if messages[-1]["role"] == "tool":
-            message = {"role": "assistant", "content": "result"}
-        else:
-            message = {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "lookup",
-                        "type": "function",
-                        "function": {"name": "lookup", "arguments": "{}"},
-                    },
-                ],
-            }
-        return Response(
-            200, json={"choices": [{"message": message}], "usage": {"prompt_tokens": 20}}
-        )
-
-    registry.register(
-        "protocol",
-        ProtocolRunner(
-            settings=integration_settings,
-            client_factory=lambda: AsyncClient(transport=MockTransport(completions)),
-        ),
-    )
     worker = WorkerPool(
         integration_settings,
         scheduler,
@@ -433,19 +420,7 @@ async def test_worker_traces(
         enable_reaper=False,
         trace_ingestor=DefaultTraceIngestor(factory, artifact_store),
     )
-    trial = await create_trial(
-        client,
-        "protocol" if mode == "protocol" else "mock",
-        max_attempts=1,
-        agent_config={
-            "protocol": {
-                "model": "demo",
-                "api_key": "local-test",
-                "base_url": "http://model.invalid",
-                "tools": [{"name": "lookup", "static_response": "value"}],
-            }
-        },
-    )
+    trial = await create_trial(client, "mock", max_attempts=1)
     claimed = await scheduler.claim_next_trial(worker.worker_id, integration_settings.lease_seconds)
     assert claimed is not None
     await worker._process(claimed)
@@ -459,7 +434,7 @@ async def test_worker_traces(
         return
     (root,) = tree["spans"]
     assert root["attributes"]["prismeval.source"] == source
-    if mode == "protocol":
+    if mode == "events":
         flat = (await client.get(f"{url}/trace", params={"view": "flat"})).json()
         assert flat["summary"]["llm_call_count"] == 2 and flat["summary"]["tool_call_count"] == 1
         for span in flat["spans"]:

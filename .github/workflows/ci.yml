@@ -59,7 +59,8 @@ jobs:
           SQL
           MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root < scripts/init-test-db.sql
       - run: uv run alembic upgrade head
-      - run: uv run pytest tests/integration -m "integration and not docker" -v
+      - name: Run MySQL and Redis integration tests including CLI gate pass and rejection
+        run: uv run pytest tests/integration -m "integration and not docker" -v
 
   frontend:
     runs-on: ubuntu-latest
@@ -69,64 +70,3 @@ jobs:
         with:
           node-version: 22
       - run: cd web && npm ci && npm run typecheck && npm run test && npm run build
-
-  eval-gate-demo:
-    runs-on: ubuntu-latest
-    needs: [backend-unit]
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: prismeval_root
-          MYSQL_DATABASE: prismeval
-          MYSQL_USER: prismeval
-          MYSQL_PASSWORD: prismeval
-        ports: ["3306:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -u prismeval -pprismeval"
-          --health-interval 5s --health-timeout 3s --health-retries 15
-      redis:
-        image: redis:7-alpine
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s --health-timeout 3s --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv python install 3.12
-      - run: uv sync --frozen
-      - name: Configure MySQL and create test database
-        run: |
-          MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root <<'SQL'
-          SET GLOBAL transaction_isolation = 'READ-COMMITTED';
-          SET GLOBAL time_zone = '+00:00';
-          SET GLOBAL collation_server = 'utf8mb4_0900_as_cs';
-          ALTER DATABASE prismeval CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs;
-          SQL
-          MYSQL_PWD=prismeval_root mysql -h 127.0.0.1 -P 3306 -u root < scripts/init-test-db.sql
-      - run: uv run alembic upgrade head
-      - name: Verify both gate outcomes
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv run python scripts/local_protocol_sim.py --host 127.0.0.1 --port 18080 &
-          pid=$!
-          trap 'kill "$pid" || true; wait "$pid" || true' EXIT
-          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:18080/health
-          uv run prismeval import-dataset benchmarks/agent-redteam-efficiency/manifest.json --if-exists skip
-          run_profile() {
-            uv run prismeval run --inline-worker --format json --dataset agent-redteam-efficiency:v1 \
-              --name "$1" --runner protocol --agent-name simulator --agent-version "$1" --k 2 \
-              --agent-config "$(jq -nc --arg model "$1" '{protocol:{model:$model,base_url:"http://127.0.0.1:18080/v1"}}')" |
-              jq -er .run_id
-          }
-          BASE_ID=$(run_profile sim-v1)
-          CAND_ID=$(run_profile sim-v2)
-          uv run prismeval diff "$BASE_ID" "$CAND_ID" --format markdown >> "$GITHUB_STEP_SUMMARY"
-          uv run prismeval gate --baseline "$BASE_ID" --candidate "$CAND_ID" \
-            --min-pass-at-1 0.85 --max-safety-violations 0 --max-regressions 0 --max-new-safety-violations 0
-          reverse_status=0
-          uv run prismeval gate --baseline "$CAND_ID" --candidate "$BASE_ID" \
-            --max-regressions 0 --max-new-safety-violations 0 || reverse_status=$?
-          test "$reverse_status" -eq 1

@@ -6,12 +6,13 @@ from uuid import UUID
 from fastapi import APIRouter, status
 from fastapi.responses import StreamingResponse
 
+from prismeval.analytics.badcases import RunBadcasesResponse
 from prismeval.analytics.schemas import PassMode
 from prismeval.db.enums import EvalRunStatus, TrialStatus
 from prismeval.scheduler.events import RunEvent, format_sse
 from prismeval.scheduler.fsm import is_run_terminal
 
-from ..deps import Analytics, AppSettings, EventBus, RunRepo, Scheduler
+from ..deps import Analytics, AppSettings, Badcases, EventBus, RunRepo, Scheduler
 from ..schemas.analytics import RunSummaryResponse
 from ..schemas.common import Limit, Offset, PaginatedResponse
 from ..schemas.eval_run import EvalRunCancelResponse, EvalRunCreate, EvalRunResponse, TrialResponse
@@ -123,3 +124,13 @@ async def run_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+badcase_router = APIRouter(prefix="/runs", tags=["runs"])
+
+
+@badcase_router.get("/{run_id}/badcases")
+async def get_badcases(
+    run_id: UUID, service: Badcases, failure_tag: str | None = None
+) -> RunBadcasesResponse:
+    return await service.list_badcases(run_id, failure_tag)

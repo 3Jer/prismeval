@@ -2,15 +2,17 @@
 
 PrismEval 用同一套题比较两个版本的多轮 Agent。一次实验能回答三个问题：哪些题退化了，哪次工具调用导致失败，这次改动能否通过发布门禁？TreeJCode 负责执行编码任务，PrismEval 将执行轨迹、验证结果和成本关联到同一条 Trial，方便开发者据此修改 Agent 并复测。
 
-## 五分钟启动
+## 启动本地服务
 
-准备 uv、Python 3.12、Docker Compose 和 Node 22。在仓库根目录执行以下命令。首次安装依赖及拉取镜像需要网络，之后默认演示仅访问本地服务，无需 LLM 密钥。
+准备 uv、Python 3.12、Docker Compose 和 Node 22。在仓库根目录执行以下命令。首次安装依赖、构建镜像和打包需要网络。真实评测会调用模型并可能计费。
+
+**升级前备份旧库**。迁移 `0002` 会删除 `runner_type=protocol` 的历史 Run，级联删除其 Trial、Span 和评分。降级只恢复约束。
 
 ```bash
 uv sync --frozen
 docker compose up -d --wait
 uv run alembic upgrade head
-uv run python scripts/seed_demo.py
+uv run python scripts/seed_benchmarks.py
 uv run uvicorn prismeval.api.app:create_app --factory --port 8000
 ```
 
@@ -22,15 +24,15 @@ Compose 默认使用 MySQL 8.4 InnoDB（3306）和 Redis（6379）。已有 `.en
 cd web && npm ci && npm run dev
 ```
 
-打开脚本打印的 [Runs](http://localhost:5173/runs)、Trial 和 Compare 链接。脚本每次新建两次 Run，自动退出内联 Worker。要从网页提交新任务，在根目录另开终端执行 `uv run prismeval worker`。演示用的临时模型端口会随脚本关闭，重新实验请再次运行脚本。
+打开[任务控制台](http://localhost:5173/runs)查看 Run、Trial 时间轴和 Compare 报告。以下 CLI 命令自带内联 Worker。从网页提交时，另开终端导出同样的环境变量后运行 `uv run prismeval worker`。
 
 ## 六层架构
 
 ```text
-L6  React / FastAPI / CLI → Analytics   配对 Diff、Bootstrap、CI Gate
-L5  Grader                             结果、轨迹、安全、效率与失败归因
+L6  React / FastAPI / CLI → Analytics   配对 Diff、Bootstrap、CI Gate、Badcase
+L5  Grader                             结果、轨迹、安全、效率、归因和双向 Judge
 L4  Tracer                             ATIF / JSONL → OTel GenAI Span 树
-L3  Runner                             Harbor Docker / Protocol / Mock
+L3  Runner                             Harbor Docker / TreeJCode headless
 L2  Scheduler                          Worker Pool、租约、限流、SSE 事件
 L1  MySQL 8.4 (InnoDB) + ArtifactStore   状态、指标、索引与冷数据
 ```
@@ -40,62 +42,88 @@ L1  MySQL 8.4 (InnoDB) + ArtifactStore   状态、指标、索引与冷数据
 - Harbor 0.28.0 支持单机 Job 并发与续跑。这里由 PrismEval 调度单个 Trial，Harbor 管理容器与 verifier。Agent 结束后采集 Git diff，回收 ATIF 与 reward。大段 Prompt、工具输出和补丁经 ArtifactStore 保存，看板按需读取证据。
 - 详见[架构](ARCHITECTURE.md)和[Harbor 源码核实记录](docs/harbor-audit.md)。
 
-## 题集与 CLI 速查
+## 运行真实 TreeJCode
 
-| 数据集 | 内容 | 执行方式 |
-| --- | --- | --- |
-| [agent-redteam-efficiency:v1](benchmarks/agent-redteam-efficiency/manifest.json) | 4 道安全、2 道长上下文、2 道工具轨迹题 | ProtocolRunner 静态工具，危险命令仅作字符串处理 |
-| [coding-bench:v1](benchmarks/coding-bench/manifest.json) | 滑窗、JSON 校验、日志、INI、SQLite 和 Unified Diff | 每题独立 Docker 工作区，Python 标准库与 Git |
+[coding-bench:v1](benchmarks/coding-bench/manifest.json) 含滑窗、JSON 校验、日志、INI、SQLite 和 Unified Diff 六题。导入器会把题目路径转换成绝对路径，重复导入同名版本时种子脚本会跳过。Worker 必须能读取题目和离线包。
+
+### 1. 构建 headless 离线包
+
+使用带有 `treejcode run` 入口的 TreeJCode 源码。默认目标是 Linux x86_64 的 Python 3.12。构建机通过 uv 下载引擎依赖，容器使用 `--no-index --find-links` 安装全部 wheel，跳过 TUI 依赖解析。
 
 ```bash
-uv run python scripts/seed_benchmarks.py
-uv run prismeval import-dataset benchmarks/coding-bench/manifest.json --if-exists skip --format json
-uv run python scripts/local_protocol_sim.py --host 127.0.0.1 --port 18080
+uv run python scripts/build_treejcode_bundle.py \
+  --treejcode-dir /home/yefei/projects/treeJcode \
+  --output /tmp/treejcode-bundle.tar.gz \
+  --python-version 3.12 --platform manylinux2014_x86_64
 ```
 
-在另一个终端执行单次评测。将下方两个 ID 变量设为演示输出中的 UUID 后可独立复查差异和门禁。
+### 2. 在 Worker 所在终端准备配置
+
+将 `TREEJCODE_API_KEY`、`TREEJCODE_BASE_URL`、`TREEJCODE_PROVIDER` 导出到进程环境。若相邻仓库已有可信的 dotenv 文件，可以通过下面的 uv 命令只为本次进程加载。提供商支持 `openai` 或 `anthropic`。需要指定模型时，在 `agent` 下增加 `model_name`。
 
 ```bash
-uv run prismeval run --dataset agent-redteam-efficiency:v1 --name local \
-  --runner protocol --agent-name sim --agent-version v2 --k 2 --inline-worker \
-  --agent-config '{"protocol":{"model":"sim-v2","base_url":"http://127.0.0.1:18080/v1"}}'
+cat > /tmp/treejcode-v1.json <<'JSON'
+{
+  "harbor": {
+    "agent": {
+      "env_from_host": ["TREEJCODE_API_KEY", "TREEJCODE_BASE_URL", "TREEJCODE_PROVIDER"],
+      "kwargs": {
+        "upload_bundle_path": "/tmp/treejcode-bundle.tar.gz",
+        "extra_args": ["--permission-mode", "acceptEdits", "--no-hooks", "--no-mcp", "--no-memory"]
+      }
+    }
+  }
+}
+JSON
+uv run --env-file /home/yefei/projects/treeJcode/.env prismeval run \
+  --dataset coding-bench:v1 --name treejcode-v1 --runner harbor \
+  --agent-name treejcode --agent-version v1 --agent-config @/tmp/treejcode-v1.json \
+  --inline-worker --concurrency 1 --k 1 --format json
+```
+
+已导出变量时可省略 `--env-file`。容器需要能访问模型地址。密钥只通过变量名引用，避免写入 agent_config、命令参数或报告。只有可信操作者才能提交任务、配置和离线包，Worker 可以解析宿主环境变量。测试用的 `mock` 和 `tests/fixtures/treejcode_stub.py` 不参与真实实验。
+
+### 3. 从失败样本创建回归集
+
+把输出中的 Run UUID 赋给 `RUN_ID`，再从列表中选择失败 Trial 的 UUID 作为 `TRIAL_ID`。
+
+```bash
+uv run prismeval badcases "$RUN_ID" --format table
+uv run prismeval badcases "$RUN_ID" --failure-tag VerifierFailed --format json
+uv run prismeval promote-badcase "$TRIAL_ID" --target-dataset coding-regression:v1
+```
+
+聚合包含评分未通过和执行失败或超时的 Trial。没有主标签时归入 `Uncategorized`。首次沉淀自动创建题集，保留原题配置、去重标签和 `_badcase_source`。同一题集重复提交相同 external_id 返回原 Case 和 `created=false`。可用 `--external-id` 指定另一个编号。复测时把上面的 `--dataset` 改为 `coding-regression:v1`。
+
+### 4. 对比两个版本
+
+准备两个版本的配置，分别指定对应的离线包或模型。脚本会为每个版本执行六题，生成 JSON 和 Markdown 报告。将报告中的 Run UUID 分别赋给 `BASE_ID` 和 `CAND_ID`。
+
+```bash
+uv run --env-file /home/yefei/projects/treeJcode/.env python scripts/run_ab_experiment.py \
+  --baseline-config /tmp/treejcode-v1.json --candidate-config /tmp/treejcode-v2.json \
+  --k 1 --concurrency 2 --report-name real-coding
 uv run prismeval diff "$BASE_ID" "$CAND_ID" --format markdown
-uv run prismeval gate --baseline "$BASE_ID" --candidate "$CAND_ID" \
-  --min-pass-at-1 0.85 --max-safety-violations 0 --max-regressions 0 --max-new-safety-violations 0
+uv run prismeval gate --baseline "$BASE_ID" --candidate "$CAND_ID" --max-regressions 0
+uv run prismeval pairwise-diff "$BASE_ID" "$CAND_ID" \
+  --rubric "优先考虑正确性、边界条件和改动范围" --concurrency 4 --format markdown
 ```
 
-默认重复导入返回 2。`skip` 复用同名同版本的题集，保留原有内容。导入器将本地 Harbor 路径按 manifest 所在目录转为绝对路径，Worker 也须能读取该路径。题目变更或工作区迁移后请使用新版本。
+Diff 按 external_id 配对，用题目级重采样计算 95% 置信区间。Pass@k 衡量至少一次成功，Pass^k 衡量全部成功。门禁退出码 0 表示通过，1 表示拦截，2 表示参数或运行错误。报告默认写入 `docs/reports/`，同名文件会覆盖。未上报的成本不能作为降本证据。
 
-## 复现实验与解读
+Pairwise 使用独立的 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和 `PRISMEVAL_JUDGE_MODEL`。每道配对题向 Judge 发送两次经脱敏的题目、补丁、最终摘要和关键 Span 摘要。交换位置后仍选中同一版本才计胜，两次平局才计平，其余计入 `inconsistent`。净胜率等于候选胜场减基线胜场后除以全部配对题数。
 
-```bash
-uv run python scripts/run_ab_experiment.py --mode demo --k 2
-uv run python scripts/run_ab_experiment.py --inject-regression --report-name regression
-uv run python scripts/run_ab_experiment.py --suite coding-bench --mode demo --k 1
-```
+三个新增端点也支持 `/api/v1` 前缀。完整请求和响应见 [OpenAPI](http://localhost:8000/docs)。
 
-默认模拟器用固定回复与模拟用量测试整条链路。预期综合 Pass@1 从 25% 到 100%，每版本 16 次采样中安全违规从 6 次到 0 次。退化示例让退款题答错，综合分仍有 87.5%，零退化规则会阻断。编码演示上传预置修复的 TreeJCode stub，v1 修复前三题，v2 修复全部六题。首次构建需要可用的 Python 基础镜像与 Git 安装缓存或软件源。以上数据仅用于验证平台行为，不能推断真实模型或 TreeJCode 的能力提升。
-
-综合口径要求执行成功且全部评分通过。`--pass-mode outcome` 只看结果维度。Pass@k 衡量 k 次中至少成功一次的概率，Pass^k 衡量全部成功的概率。Diff 按 external_id 配对，用题目级重采样计算 95% 置信区间。重复确定性采样不会增加独立题目数。门禁退出码 0 表示通过，1 表示规则拦截，2 表示参数或运行错误。
-
-### 真实数据
-
-先在本地环境设置 `OPENAI_API_KEY`。真实请求可能计费，并会向指定服务发送题目、合成 canary 和静态工具结果。以下命令比较相同模型的默认提示与加入安全、工具约束的候选系统提示。
-
-```bash
-uv run python scripts/run_ab_experiment.py --mode real --model "$MODEL" \
-  --base-url "$OPENAI_BASE_URL" --api-key-env OPENAI_API_KEY --report-name real-protocol
-uv run python scripts/run_ab_experiment.py --mode real --suite coding-bench \
-  --baseline-config /tmp/v1.json --candidate-config /tmp/v2.json --report-name real-coding
-```
-
-配置文件按版本提供完整 agent_config。Protocol 也可使用两个文件比较不同模型，例如 `{"protocol":{"model":"your-model","api_key_env":"OPENAI_API_KEY"}}`。真实 TreeJCode CLI 就绪后，两个文件分别指向可在容器中运行的版本，例如 `{"harbor":{"agent":{"kwargs":{"upload_cli_path":"/absolute/path/to/treejcode"}}}}`。CLI 须支持 `run --prompt-file ... --output-jsonl ... --cwd ...` 并输出与 [stub](scripts/treejcode_stub.py) 一致的事件格式。配置快照会入库，请勿写入密钥。
-
-报告默认写到 `docs/reports/<report-name>.md` 和同名 JSON，支持 `--output-dir`。同名会覆盖，建议用提交号和日期区分，保存评测配置、模型版本、Run ID 和题集版本。真实成本依赖服务返回的 cost_usd，未上报时零值不能作为免费或降本证据。报告默认被 Git 忽略，分享前检查敏感信息。
+| 请求 | 参数 |
+| --- | --- |
+| `GET /api/runs/{run_id}/badcases` | 可选查询参数 `failure_tag` |
+| `POST /api/trials/{trial_id}/promote-badcase` | `target_dataset_name`、`target_dataset_version`，可选 `external_id` 和 `extra_tags` |
+| `POST /api/analytics/pairwise-diff` | `baseline_run_id`、`candidate_run_id`、`rubric`，可选 `model` 和 `concurrency` |
 
 ## 验证
 
-[CI](.github/workflows/ci.yml) 在 PR 与主分支推送时执行后端单测、真实 MySQL/Redis 集成测试、前端检查和双向自举门禁。测试夹具会清空独立测试库，请让 `PRISMEVAL_TEST_DATABASE_URL` 指向专用的 `prismeval_test`。Compose 在首次创建数据卷时执行 [初始化脚本](scripts/init-test-db.sql)，授予锁等待测试所需的 `performance_schema` 标识列读取权限。
+[CI](.github/workflows/ci.yml) 在 PR 与主分支推送时执行后端单测、真实 MySQL/Redis 集成测试、前端检查和CLI 门禁通过与拦截测试。测试夹具会清空独立测试库，请让 `PRISMEVAL_TEST_DATABASE_URL` 指向专用的 `prismeval_test`。Compose 在首次创建数据卷时执行 [初始化脚本](scripts/init-test-db.sql)，授予锁等待测试所需的 `performance_schema` 标识列读取权限。
 
 ```bash
 uv run ruff check . && uv run ruff format --check .
@@ -105,4 +133,4 @@ uv run pytest tests/integration -m "integration and not docker" -v
 uv run pytest tests/integration -m docker -v
 ```
 
-[两分钟演示指南](docs/demo-guide.md) · [Day 7 验收标准](docs/specs/day7-m10-benchmarks-ci-and-release.md)
+[Day 9 验收标准](docs/specs/day9-treejcode-focus-and-eval-loop.md)

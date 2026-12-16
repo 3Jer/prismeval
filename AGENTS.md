@@ -9,7 +9,7 @@
 **PrismEval** 是一个面向多轮、有状态、带工具副作用 Agent 的离线/回归评测与轨迹归因平台（全栈 Python 后端 + 轻量 React 看板），与自研 Coding Agent **TreeJCode** 形成「构建 → 评测 → 归因 → 迭代」闭环。
 
 **每次开工前必做**：
-1. 通读 `ARCHITECTURE.md`，确认全局 6 层架构、领域模型与 7 天演进边界及 Day 8 数据库迁移约定。
+1. 通读 `ARCHITECTURE.md`，确认全局 6 层架构、领域模型与 7 天演进边界、Day 8 数据库迁移约定和 Day 9 TreeJCode 评测闭环。
 2. 阅读当前任务对应的 Spec 文件（位于 `docs/specs/`），**严格只实现 Spec 中「做什么」范围的内容**，不提前写后续天的代码，也不顺手重构无关模块。
 3. 涉及 Harbor 接入时，先阅读 `docs/harbor-audit.md`（若尚未生成，须先核实上游源码再编码）。
 
@@ -31,21 +31,22 @@
 ├── src/prismeval/
 │   ├── config.py               # pydantic-settings 统一配置
 │   ├── errors.py               # 领域异常体系（FSM/Lease/RateLimit/Timeout 等）
-│   ├── cli.py                  # CLI 入口（worker / run / diff / gate）
+│   ├── cli.py                  # CLI 入口（worker / run / diff / gate / badcases / promote-badcase / pairwise-diff）
 │   ├── db/                     # [L1] SQLAlchemy 2.0 async 模型、enums、engine、repositories/
 │   ├── storage/                # [L1] ArtifactStore Protocol + local.py（预留 s3.py）
 │   ├── scheduler/              # [L2] Trial FSM、SKIP LOCKED、Lease/Reaper、Redis Lua 限流、Worker Pool、Pub/Sub
-│   ├── runner/                 # [L3] AgentRunner Protocol、registry、mock_runner、harbor_runner、treejcode_agent、protocol_runner
+│   ├── runner/                 # [L3] AgentRunner Protocol、registry、mock_runner、harbor_runner、treejcode_agent
 │   ├── tracer/                 # [L4] OTel GenAI Span schema、atif_adapter、event_adapter、冷热 writer/query
-│   ├── grader/                 # [L5] BaseGrader Protocol、pipeline、outcome/trajectory/safety/llm_judge/attribution
-│   ├── analytics/              # [L6] Pass@k / Pass^k、A/B Diff + Bootstrap CI、CI 门禁
+│   ├── grader/                 # [L5] BaseGrader Protocol、pipeline、outcome/trajectory/safety/llm_judge/attribution/pairwise
+│   ├── analytics/              # [L6] Pass@k / Pass^k、A/B Diff + Bootstrap CI、CI 门禁、badcases
 │   └── api/                    # FastAPI 薄入口（app.py、deps.py、schemas/、routers/、SSE）
 ├── web/                        # [L6] React + Vite + Tailwind（仅 3 个核心页面，Day 6 起建）
-├── benchmarks/                 # 评测题集（SWE/Terminal-Bench 子集 + TreeJCode 安全红队/长上下文）
-├── scripts/                    # 种子数据、演示、压测辅助脚本
+├── benchmarks/                 # coding-bench 容器题集
+├── scripts/                    # 导入 coding-bench、构建离线包、运行真实 A/B 实验
 ├── artifacts/                  # LocalFS 默认冷存储目录（gitignored）
 └── tests/
     ├── conftest.py             # 共享测试夹具
+    ├── fixtures/               # treejcode_stub.py 仅作测试桩
     ├── unit/                   # 纯单测（零外部依赖）
     └── integration/            # 真实 MySQL/Redis 集成测试（@pytest.mark.integration）
 ```
@@ -108,6 +109,14 @@ uv run pytest                                 # 全量测试
 2. **不 fork、不改源码**：Harbor 通过 `uv` 锁定版本引入；如发现上游缺陷或缺失扩展点，记录到 `docs/harbor-audit.md`，本地不维护 patch。
 3. **单 Trial 粒度调用**：并发调度权完全归 PrismEval `scheduler` 所有；`harbor_runner.py` 每次仅驱动**单个 Trial**，禁止把批量并发调度交给 Harbor Job。
 4. **复用优先**：轨迹优先读 ATIF，结果优先读 verifier reward，不重复解析容器裸日志。
+
+### Day 9 TreeJCode 评测边界
+
+- 真实评测使用 `harbor` 和 `coding-bench:v1`，`mock` 仅用于单测和调度容错验证。禁止在真实实验脚本中引用测试桩。
+- 按 [README](README.md) 打包 TreeJCode headless wheelhouse。容器内仅通过 `--no-index --find-links` 安装，宿主机依赖仍由 uv 管理。
+- 配置快照只记录 `env_from_host` 中的凭据变量名。Worker 运行时解析，异常、日志和产物不得泄漏解析值。仅允许可信人员向持有凭据的 Worker 提交配置和任务。
+- LLM 耗时写入 ATIF `Step.extra.latency_ms`，工具耗时写入结果的 `extra`。保留顶层耗时和事件流兼容读取。
+- Badcase 沉淀复用 Dataset 和 Case，按目标题集与 external_id 保证并发幂等。Pairwise 在 L6 配对、L5 双向独立裁决，冷数据经 ArtifactStore 读取并脱敏。不得引入 M11 录制回放。
 
 ### 4.3 禁止重中间件蔓延
 

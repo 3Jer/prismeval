@@ -1,4 +1,4 @@
-"""Layer 3: AgentRunner protocol and adapters (Harbor, TreeJCode, ProtocolRunner)."""
+"""Layer 3: AgentRunner protocol and adapters (Harbor, TreeJCode)."""
 
 from __future__ import annotations
 

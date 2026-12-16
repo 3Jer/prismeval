@@ -20,7 +20,11 @@ _FILE_OPERATION_TIMEOUT_SECONDS = 30
 
 
 def _metrics(usage: dict[str, Any]) -> Metrics:
+    writes = usage.get("cache_write_tokens")
+    if writes is None:
+        writes = usage.get("cache_creation_input_tokens")
     return Metrics(
+        extra={"cache_write_tokens": writes} if writes is not None else None,
         prompt_tokens=usage.get("input_tokens"),
         completion_tokens=usage.get("output_tokens"),
         cached_tokens=usage.get("cache_read_tokens"),
@@ -57,11 +61,14 @@ def build_atif_trajectory(
             if content is not None and not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False)
             observation = step.setdefault("observation", {"results": []})
+            extra = {"is_error": event.get("is_error", False)}
+            if event.get("latency_ms") is not None:
+                extra["latency_ms"] = event["latency_ms"]
             observation["results"].append(
                 {
                     "source_call_id": event["tool_call_id"],
                     "content": content,
-                    "extra": {"is_error": event.get("is_error", False)},
+                    "extra": extra,
                 }
             )
             continue
@@ -82,6 +89,8 @@ def build_atif_trajectory(
             step["llm_call_count"] = 0
         else:
             turn = event.get("turn", turn)
+            if event.get("latency_ms") is not None:
+                step["extra"] = {"latency_ms": event["latency_ms"]}
             usage_by_step.append(usage)
             step.update(
                 model_name=event.get("model"),
@@ -151,6 +160,8 @@ class TreeJCodeHarborAgent(BaseAgent):
         command_template: str | None = None,
         install_script: str | None = None,
         upload_cli_path: str | None = None,
+        upload_bundle_path: str | None = None,
+        python_bin: str = "python3",
         target_cli_path: str = "/usr/local/bin/treejcode",
         workspace_dir: str = "/workspace",
         extra_args: list[str] | None = None,
@@ -167,6 +178,8 @@ class TreeJCodeHarborAgent(BaseAgent):
         self._command_template = command_template
         self._install_script = install_script
         self._upload_cli_path = Path(upload_cli_path).expanduser() if upload_cli_path else None
+        self._bundle = Path(upload_bundle_path).expanduser() if upload_bundle_path else None
+        self._python_bin = python_bin
         self._target_cli_path = target_cli_path
         self._workspace_dir = workspace_dir
         self._extra_args = list(extra_args or [])
@@ -176,6 +189,30 @@ class TreeJCodeHarborAgent(BaseAgent):
         return self._version
 
     async def setup(self, environment: BaseEnvironment) -> None:
+        if self._bundle is not None:
+            if not await asyncio.to_thread(self._bundle.is_file):
+                raise FileNotFoundError(f"TreeJCode bundle not found at {self._bundle}")
+            archive = "/tmp/treejcode-bundle.tar.gz"
+            wheels = "/tmp/treejcode-wheels"
+
+            async def execute(command: str) -> None:
+                result = await environment.exec(command, timeout_sec=90, user="root")
+                if result.return_code:
+                    raise RuntimeError(
+                        f"TreeJCode bundle setup exited with code {result.return_code}"
+                    )
+
+            try:
+                async with asyncio.timeout(_FILE_OPERATION_TIMEOUT_SECONDS):
+                    await environment.upload_file(self._bundle, archive)
+                await execute(f"mkdir -m 700 {wheels}")
+                await execute(f"tar -xzf {archive} -C {wheels}")
+                await execute(
+                    f"{shlex.quote(self._python_bin)} -m pip install --no-index "
+                    f"--find-links {wheels} --no-deps {wheels}/*.whl"
+                )
+            finally:
+                await execute(f"rm -rf -- {archive} {wheels}")
         if self._upload_cli_path is not None:
             if not await asyncio.to_thread(self._upload_cli_path.is_file):
                 raise FileNotFoundError(f"TreeJCode CLI file not found at {self._upload_cli_path}")
@@ -259,7 +296,7 @@ class TreeJCodeHarborAgent(BaseAgent):
         except (OSError, TypeError, ValueError, KeyError):
             if result.return_code == 0:
                 raise
-            self.logger.warning("Failed to process TreeJCode's partial output", exc_info=True)
+            self.logger.warning("Failed to process TreeJCode's partial output")
         if result.return_code != 0:
             raise NonZeroAgentExitCodeError(f"TreeJCode CLI exited with code {result.return_code}")
 
@@ -286,7 +323,9 @@ class TreeJCodeHarborAgent(BaseAgent):
                 async with asyncio.timeout(_FILE_OPERATION_TIMEOUT_SECONDS):
                     await environment.download_file(container_events, host_events)
             except (OSError, RuntimeError) as exc:
-                self.logger.warning("Could not download TreeJCode events.jsonl: %s", exc)
+                self.logger.warning(
+                    "Could not download TreeJCode events.jsonl: %s", type(exc).__name__
+                )
 
     async def _convert_output(
         self,

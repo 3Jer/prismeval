@@ -112,7 +112,7 @@
 - **ATIF 模型（`harbor.models.trajectories`）**：
   - 当前最高版本 `ATIF-v1.8`，核心 Pydantic 模型：`Trajectory`、`Agent`、`Step`、`ToolCall`、`Observation`、`ObservationResult`、`Metrics`、`FinalMetrics`。
   - 关键校验约束：
-    - `Trajectory` 与 `Step` 均配置 `extra="forbid"`。
+    - `Trajectory` 与 `Step` 均配置 `extra="forbid"`。Day 9 复核确认 Step 没有顶层 latency_ms 字段。生产者使用 Step.extra、ObservationResult.extra 和 Metrics.extra 保存扩展指标。
     - `steps` 至少 1 条，`step_id` 必须从 `1` 开始严格连续递增。
     - `source` 仅允许 `"system" | "user" | "agent"`；`model_name` / `reasoning_content` / `tool_calls` / `metrics` 仅允许出现在 `source == "agent"` 的 Step 上。
     - `ObservationResult.source_call_id` 非空时必须命中同一 Step 内 `tool_calls` 中的 `tool_call_id`。
@@ -141,10 +141,10 @@
   - 本地文件系统 + 本地 DB 持久化；
   - 单进程内 `TrialQueue` 并发控制（`n_concurrent_trials` + `AgentConfig.n_concurrent`）与异常重试策略（`RetryConfig`）。
 - **PrismEval 平台层的真实增量价值**：
-  1. **多进程水平扩展的可靠调度与容错**：PostgreSQL `FOR UPDATE OF trials SKIP LOCKED` 跨进程抢占 + 租约心跳 + Fencing（`lease_owner + attempt`）防僵尸写 + `kill -9` 后 Reaper 回收与无状态容器清场；
+  1. **多进程水平扩展的可靠调度与容错**：MySQL 8.4 单独锁定 trials 的 `FOR UPDATE SKIP LOCKED` 跨进程抢占 + 租约心跳 + Fencing（`lease_owner + attempt`）防僵尸写 + `kill -9` 后 Reaper 回收与无状态容器清场；
   2. **跨实验全局配额治理**：Redis Lua 原子双维度令牌桶（RPM/TPM），多个并发 `EvalRun` 共享同一 API Key 配额；
   3. **常驻控制面**：REST API + SSE 实时进度流 + 远程取消控制面；
-  4. **可观测与冷热分离**：ATIF / 事件流统一转 OTel GenAI Span 树进 PG 索引，大 Payload 落 `ArtifactStore` 按需懒加载；
+  4. **可观测与冷热分离**：ATIF / 事件流统一转 OTel GenAI Span 树进 MySQL 索引，大 Payload 落 `ArtifactStore` 按需懒加载；
   5. **多维评分与归因**：在 Harbor `outcome` reward 之外补齐 `trajectory / safety / efficiency`、失败根因打标与 LLM-as-a-Judge；
   6. **科学实验对比与工程闭环**：跨版本 A/B Diff、`Pass@k / Pass^k`、Bootstrap CI、Regression 预警、CI 门禁与 3 页看板；
-  7. **通用协议被测体**：`ProtocolRunner` 覆盖非容器的 OpenAI-compatible / MCP 多轮工具 Agent。
+  7. **Day 9 评测闭环**：TreeJCode 失败归因、回归集沉淀与双向 Pairwise Judge。

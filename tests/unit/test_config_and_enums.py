@@ -78,7 +78,7 @@ def test_enum_values() -> None:
         TrialStatus,
     )
 
-    assert {member.value for member in RunnerType} == {"mock", "harbor", "protocol"}
+    assert {member.value for member in RunnerType} == {"mock", "harbor"}
     assert {member.value for member in EvalRunStatus} == {
         "pending",
         "running",

@@ -18,11 +18,13 @@ from prismeval.db.enums import RunnerType, TrialStatus
 from prismeval.db.models import Case, Trial
 from prismeval.db.types import db_now_plus_seconds
 from prismeval.errors import LeaseLostError
-from prismeval.runner.protocol_runner import ProtocolRunner
+from prismeval.runner.base import RunnerResult, TrialExecutionRequest
+from prismeval.runner.mock_runner import MockRunner
 from prismeval.runner.registry import RunnerRegistry
 from prismeval.scheduler.events import RunEventBus
 from prismeval.scheduler.store import ClaimedTrial, SchedulerStore
 from prismeval.scheduler.worker import WorkerPool
+from prismeval.storage.base import ArtifactStore
 from prismeval.storage.local import LocalArtifactStore
 from prismeval.tracer import DefaultTraceIngestor, TraceIngestRequest
 
@@ -386,16 +388,18 @@ async def test_worker_grades_without_rerunning_agent(
     agent_calls = 0
     judge_calls = 0
 
-    def agent(_: Request) -> Response:
-        nonlocal agent_calls
-        agent_calls += 1
-        return Response(
-            200,
-            json={
-                "choices": [{"message": {"content": "fixture-secret"}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 3},
-            },
-        )
+    class TestAgent(MockRunner):
+        async def run(
+            self, request: TrialExecutionRequest, artifact_store: ArtifactStore
+        ) -> RunnerResult:
+            nonlocal agent_calls
+            agent_calls += 1
+            prefix = f"{request.artifact_prefix}/attempt_{request.attempt}"
+            await artifact_store.append_jsonl(
+                f"{prefix}/events.jsonl",
+                {"type": "llm_response", "turn": 1, "message": "fixture-secret"},
+            )
+            return RunnerResult(output_summary="fixture-secret")
 
     def judge(_: Request) -> Response:
         nonlocal judge_calls
@@ -403,13 +407,7 @@ async def test_worker_grades_without_rerunning_agent(
         return Response(500)
 
     registry = RunnerRegistry()
-    registry.register(
-        "protocol",
-        ProtocolRunner(
-            settings=integration_settings,
-            client_factory=lambda: AsyncClient(transport=MockTransport(agent)),
-        ),
-    )
+    registry.register("mock", TestAgent())
     worker = WorkerPool(
         settings=integration_settings,
         store=SchedulerStore(factory),
@@ -433,18 +431,7 @@ async def test_worker_grades_without_rerunning_agent(
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
     ):
-        (trial,) = await _create_trial(
-            client,
-            config,
-            runner_type="protocol",
-            agent_config={
-                "protocol": {
-                    "base_url": "https://example.test/v1",
-                    "model": "test",
-                    "api_key": "fixture-key",
-                }
-            },
-        )
+        (trial,) = await _create_trial(client, config)
         url = f"/api/v1/trials/{trial['id']}"
         stop = asyncio.Event()
         task = asyncio.create_task(worker.run_forever(stop))

@@ -29,7 +29,7 @@ async def test_coding_bench(
         "harbor": {
             "agent": {
                 "kwargs": {
-                    "upload_cli_path": str(ROOT / "scripts/treejcode_stub.py"),
+                    "upload_cli_path": str(ROOT / "tests/fixtures/treejcode_stub.py"),
                     "extra_args": ["--profile", "v2"],
                 }
             }

@@ -106,7 +106,7 @@ export function CreateRunModal({
           <p className="notice">No datasets with cases are available. Add a dataset with cases through the API and reopen this form.</p>
         )}
         <label className="label">Runner
-          <select className="input" name="runner_type" defaultValue="mock">
+          <select className="input" name="runner_type" defaultValue="harbor">
             {runnerTypes.map((runner) => <option key={runner}>{runner}</option>)}
           </select>
         </label>

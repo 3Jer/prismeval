@@ -6,9 +6,15 @@ from uuid import UUID
 from fastapi import APIRouter, Query
 
 from prismeval.analytics.schemas import PassMode
+from prismeval.grader.pairwise import PairwiseDiffReport
 
-from ..deps import Analytics
-from ..schemas.analytics import GateEvaluateRequest, GateResultResponse, RunDiffResponse
+from ..deps import Analytics, PairwiseJudge
+from ..schemas.analytics import (
+    GateEvaluateRequest,
+    GateResultResponse,
+    PairwiseDiffRequest,
+    RunDiffResponse,
+)
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
@@ -46,3 +52,13 @@ async def evaluate_gate(body: GateEvaluateRequest, service: Analytics) -> GateRe
         seed=body.seed,
     )
     return GateResultResponse.model_validate(result, from_attributes=True)
+
+
+pairwise_router = APIRouter(prefix="/analytics", tags=["analytics"])
+
+
+@pairwise_router.post("/pairwise-diff")
+async def pairwise_diff(
+    body: PairwiseDiffRequest, service: Analytics, judge: PairwiseJudge
+) -> PairwiseDiffReport:
+    return await service.pairwise_diff(judge, **body.model_dump())

@@ -98,4 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
     app.include_router(trials.router, prefix="/api/v1")
     app.include_router(analytics.router, prefix="/api/v1")
+    for router in (runs.badcase_router, trials.promotion_router, analytics.pairwise_router):
+        app.include_router(router, prefix="/api")
+        app.include_router(router, prefix="/api/v1")
     return app

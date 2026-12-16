@@ -14,6 +14,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from prismeval.analytics.badcases import BadcaseService, PromoteBadcaseRequest, render_badcases
 from prismeval.analytics.gate import ABSOLUTE_RULES, COMPARATIVE_RULES
 from prismeval.analytics.metrics import validate_bootstrap_options
 from prismeval.analytics.render import render_diff_report, render_gate_result, render_run_summary
@@ -26,10 +27,10 @@ from prismeval.db.engine import create_engine, create_session_factory
 from prismeval.db.enums import RunnerType
 from prismeval.db.repositories import DatasetRepository, EvalRunRepository
 from prismeval.errors import ConflictError, NotFoundError, ValidationError
+from prismeval.grader.pairwise import PairwiseDiffReport, PairwiseJudgeService
 from prismeval.grader.pipeline import DefaultGraderPipeline
 from prismeval.runner.harbor_runner import HarborRunner
 from prismeval.runner.mock_runner import MockRunner
-from prismeval.runner.protocol_runner import ProtocolRunner
 from prismeval.runner.registry import RunnerRegistry
 from prismeval.scheduler.events import RunEvent, RunEventBus
 from prismeval.scheduler.fsm import TERMINAL_TRIAL_STATUSES, is_run_terminal
@@ -60,7 +61,6 @@ async def _build_worker(
     registry = RunnerRegistry()
     registry.register("mock", MockRunner())
     registry.register("harbor", HarborRunner(settings=settings))
-    registry.register("protocol", ProtocolRunner(settings=settings))
     artifact_store = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
     return WorkerPool(
         settings=settings,
@@ -283,6 +283,25 @@ async def _run_command(
     return 0
 
 
+def _pairwise_markdown(report: PairwiseDiffReport) -> str:
+    lines = [
+        f"## Pairwise Judge · {report.matched_case_count} cases",
+        f"Candidate wins {report.candidate_wins} · Baseline wins {report.baseline_wins} · "
+        f"Ties {report.ties} · Inconsistent {report.inconsistent_count}",
+        f"Consistency {report.consistency_rate:.2%} · Net win rate {report.net_win_rate:.2%}",
+    ]
+    for case in report.cases:
+        lines.extend(
+            [
+                "",
+                f"### {case.case_external_id} · {case.verdict}",
+                f"- A/B ({case.forward.winner}) {case.forward.reason}",
+                f"- B/A ({case.reversed.winner}) {case.reversed.reason}",
+            ]
+        )
+    return "\n".join(lines)
+
+
 async def _run_analytics_command(args: argparse.Namespace, settings: Settings) -> int:
     engine = create_engine(settings.database_url)
     try:
@@ -292,6 +311,50 @@ async def _run_analytics_command(args: argparse.Namespace, settings: Settings) -
                 return await _import_dataset(args, session)
         if args.command == "run":
             return await _run_command(args, settings, sessions)
+
+        if args.command == "badcases":
+            async with sessions() as session:
+                report = await BadcaseService(session).list_badcases(args.run_id, args.failure_tag)
+            print(render_badcases(report, args.format))
+            return 0
+        if args.command == "promote-badcase":
+            name, _, version = args.target_dataset.rpartition(":")
+            if not name or not version:
+                raise ValidationError("--target-dataset requires name:version")
+            body = PromoteBadcaseRequest(
+                target_dataset_name=name,
+                target_dataset_version=version,
+                external_id=args.external_id,
+            )
+            async with sessions() as session:
+                promoted = await BadcaseService(session).promote(args.trial_id, body)
+            if args.format == "json":
+                print(promoted.model_dump_json(indent=2))
+            else:
+                action = "Created" if promoted.created else "Existing"
+                print(
+                    f"**{action}** {name}:{version} / {promoted.external_id} ({promoted.case_id})"
+                )
+            return 0
+        if args.command == "pairwise-diff":
+            artifacts = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
+            pipeline = DefaultGraderPipeline(sessions, artifacts, settings)
+            judge = PairwiseJudgeService(settings, pipeline.load_context)
+            async with sessions() as session:
+                result = await AnalyticsService(session).pairwise_diff(
+                    judge,
+                    args.baseline_run_id,
+                    args.candidate_run_id,
+                    rubric=args.rubric,
+                    model=args.model,
+                    concurrency=args.concurrency,
+                )
+            print(
+                result.model_dump_json(indent=2)
+                if args.format == "json"
+                else _pairwise_markdown(result)
+            )
+            return 0
 
         validate_bootstrap_options(args.bootstrap_samples, args.confidence)
         options = {
@@ -356,6 +419,25 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--wait", action="store_true")
     run.add_argument("--inline-worker", action="store_true")
     _add_concurrency_options(run)
+
+    badcases = commands.add_parser("badcases", help="Group failed trials by failure tag")
+    badcases.add_argument("run_id", type=UUID)
+    badcases.add_argument("--failure-tag")
+    badcases.add_argument("--format", choices=("table", "markdown", "json"), default="table")
+    promote = commands.add_parser(
+        "promote-badcase", help="Add a failed case to a regression dataset"
+    )
+    promote.add_argument("trial_id", type=UUID)
+    promote.add_argument("--target-dataset", required=True)
+    promote.add_argument("--external-id")
+    promote.add_argument("--format", choices=("markdown", "json"), default="json")
+    pairwise = commands.add_parser("pairwise-diff", help="Judge matched trials in both orders")
+    pairwise.add_argument("baseline_run_id", type=UUID)
+    pairwise.add_argument("candidate_run_id", type=UUID)
+    pairwise.add_argument("--rubric", required=True)
+    pairwise.add_argument("--model")
+    pairwise.add_argument("--concurrency", type=_positive_int, default=4)
+    pairwise.add_argument("--format", choices=("markdown", "json"), default="markdown")
 
     diff = commands.add_parser("diff", help="Compare two Runs")
     diff.add_argument("baseline_run_id", type=UUID)

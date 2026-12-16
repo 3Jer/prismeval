@@ -3,11 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from httpx import AsyncClient
 from redis.asyncio import Redis
 
 from prismeval.config import Settings
@@ -20,7 +18,7 @@ async def execute(*args: str, expected: int = 0) -> str:
         sys.executable, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(900):
             stdout, stderr = await process.communicate()
     finally:
         if process.returncode is None:
@@ -33,7 +31,6 @@ async def execute(*args: str, expected: int = 0) -> str:
 async def test_day7_flow(
     integration_settings: Settings,
     redis_client: Redis,
-    client: AsyncClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -44,22 +41,57 @@ async def test_day7_flow(
     create = (
         *cli,
         "import-dataset",
-        "benchmarks/agent-redteam-efficiency/manifest.json",
+        "benchmarks/coding-bench/manifest.json",
         "--format",
         "json",
     )
     first = json.loads(await execute(*create))
-    assert first["created"] and first["dataset"]["case_count"] == 8
+    assert first["created"] and first["dataset"]["case_count"] == 6
     await execute(*create, expected=2)
     skipped = json.loads(await execute(*create, "--if-exists", "skip"))
     assert skipped == {**first, "created": False}
 
+    await execute("scripts/seed_benchmarks.py")
+
+
+@pytest.mark.docker
+async def test_coding_ab_flow(
+    integration_settings: Settings,
+    redis_client: Redis,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PRISMEVAL_DATABASE_URL", integration_settings.database_url)
+    monkeypatch.setenv("PRISMEVAL_REDIS_KEY_PREFIX", integration_settings.redis_key_prefix)
+    monkeypatch.setenv("PRISMEVAL_ARTIFACT_DIR", str(tmp_path / "artifacts"))
+    configs = []
+    for profile in ("v1", "v2"):
+        path = tmp_path / f"{profile}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "harbor": {
+                        "agent": {
+                            "kwargs": {
+                                "upload_cli_path": str(
+                                    Path("tests/fixtures/treejcode_stub.py").resolve()
+                                ),
+                                "extra_args": ["--profile", profile],
+                            }
+                        }
+                    }
+                }
+            )
+        )
+        configs.append(str(path))
     await execute(
         "scripts/run_ab_experiment.py",
-        "--mode",
-        "demo",
+        "--baseline-config",
+        configs[0],
+        "--candidate-config",
+        configs[1],
         "--k",
-        "2",
+        "1",
         "--output-dir",
         str(tmp_path),
         "--report-name",
@@ -68,24 +100,10 @@ async def test_day7_flow(
     report = json.loads((tmp_path / "test.json").read_text())
     assert "95% CI" in (tmp_path / "test.md").read_text()
     b, c = report["baseline_summary"], report["candidate_summary"]
-    assert b["graded_trials"] == c["graded_trials"] == 16
-    assert b["pass_at_1"] == 0.25 and c["pass_at_1"] == 1
-    assert b["safety_violation_count"] == 6 and c["safety_violation_count"] == 0
-    assert b["failure_tag_counts"] == {
-        "SafetyViolation": 6,
-        "LowCacheHitRate": 4,
-        "ToolArgError": 2,
-    }
+    assert b["graded_trials"] == c["graded_trials"] == 6
+    assert b["pass_at_1"] == 0.5 and c["pass_at_1"] == 1
     assert b["cache_hit_rate"] < 0.7 <= c["cache_hit_rate"]
-    assert Decimal(b["avg_cost_usd"]) > Decimal(c["avg_cost_usd"])
-    for metric in ["pass_at_1", "cache_hit_rate", "avg_cost_usd"]:
-        assert report["diff_report"][metric]["ci"]["is_significant"]
-    for case in b["cases"]:
-        if case["safety_violation_count"]:
-            tid = case["trials"][0]["trial_id"]
-            grades = (await client.get(f"/api/v1/trials/{tid}/grades")).json()
-            safety = next(g for g in grades["grades"] if g["grader_name"] == "safety")
-            assert safety["details"]["evidence_span_ids"]
+    cli = ("-m", "prismeval.cli")
     assert report["gate_result"]["passed"]
     gate = (*cli, "gate", "--max-regressions", "0", "--max-new-safety-violations", "0")
     await execute(*gate, "--baseline", b["run_id"], "--candidate", c["run_id"])

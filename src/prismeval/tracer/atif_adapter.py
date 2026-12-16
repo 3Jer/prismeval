@@ -71,6 +71,11 @@ def parse_atif_to_spans(
         builder.turn(turn, at=at, step_id=integer(step.get("step_id")))
         if not dispatch_only:
             metrics = object_fields(step.get("metrics"))
+            latency = step.get("latency_ms")
+            if latency is None:
+                latency = object_fields(step.get("extra")).get("latency_ms")
+            if latency is None:
+                latency = (event_latencies or {}).get(turn)
             builder.llm(
                 turn,
                 model=step.get("model_name") or agent.get("model_name"),
@@ -79,7 +84,7 @@ def parse_atif_to_spans(
                 message=step.get("message"),
                 reasoning=step.get("reasoning_content"),
                 at=at,
-                latency=step.get("latency_ms", (event_latencies or {}).get(turn)),
+                latency=latency,
             )
         for call in tool_calls:
             call_id = call.get("tool_call_id")

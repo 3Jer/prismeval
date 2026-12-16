@@ -5,9 +5,10 @@ from uuid import UUID
 
 from fastapi import APIRouter
 
+from prismeval.analytics.badcases import PromoteBadcaseRequest, PromoteBadcaseResponse
 from prismeval.db.enums import SpanType
 
-from ..deps import GradeQuery, GraderPipelineDep, RunRepo, TraceQuery
+from ..deps import Badcases, GradeQuery, GraderPipelineDep, RunRepo, TraceQuery
 from ..schemas.eval_run import TrialResponse
 from ..schemas.grade import TrialGradesResponse, TrialRegradeRequest
 from ..schemas.trace import SpanPayloadResponse, TrialTraceResponse
@@ -56,3 +57,13 @@ async def regrade_trial(
         grader_config_override=request.grader_config if request else None,
     )
     return TrialGradesResponse.model_validate(result, from_attributes=True)
+
+
+promotion_router = APIRouter(prefix="/trials", tags=["trials"])
+
+
+@promotion_router.post("/{trial_id}/promote-badcase")
+async def promote_badcase(
+    trial_id: UUID, body: PromoteBadcaseRequest, service: Badcases
+) -> PromoteBadcaseResponse:
+    return await service.promote(trial_id, body)

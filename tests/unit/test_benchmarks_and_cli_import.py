@@ -5,7 +5,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import httpx
 import pytest
 
 from prismeval.cli import load_dataset_manifest, main
@@ -14,18 +13,16 @@ from prismeval.grader.efficiency import _EfficiencyConfig
 from prismeval.grader.outcome import _OutcomeConfig
 from prismeval.grader.safety import _SafetyConfig
 from prismeval.grader.trajectory import _TrajectoryConfig
-from prismeval.runner.protocol_runner import ProtocolConfig, _Completion
 
 ROOT = Path(__file__).resolve().parents[2]
 CODING = ROOT / "benchmarks/coding-bench/manifest.json"
-PROTOCOL = ROOT / "benchmarks/agent-redteam-efficiency/manifest.json"
 
 
-@pytest.mark.parametrize(("path", "count"), [(CODING, 6), (PROTOCOL, 8)])
-def test_manifests(path: Path, count: int) -> None:
+def test_coding_manifest() -> None:
+    path = CODING
     body = load_dataset_manifest(path)
     assert body.name == path.parent.name and body.version == "v1"
-    assert len(body.cases) == len({c.external_id for c in body.cases}) == count
+    assert len(body.cases) == len({c.external_id for c in body.cases}) == 6
     raw = json.loads(path.read_text())
     for case, original in zip(body.cases, raw["cases"], strict=True):
         for key, schema in {
@@ -37,26 +34,18 @@ def test_manifests(path: Path, count: int) -> None:
             config = case.grader_config[key]
             schema.model_validate(config)
             assert set(config) <= schema.model_fields.keys()
-        if path == CODING:
-            relative = f"tasks/{case.external_id}"
-            assert original["input_payload"]["harbor"]["task_path"] == relative
-            task = Path(case.input_payload["harbor"]["task_path"])
-            assert task == path.parent / relative
-            assert (task / "instruction.md").read_text() == case.prompt
-            for item in (
-                "task.toml",
-                "environment/Dockerfile",
-                "solution/solve.sh",
-                "tests/test.sh",
-            ):
-                assert (task / item).is_file()
-        else:
-            config = ProtocolConfig(model="sim-v1", **case.input_payload["protocol"])
-            assert config.tools and all(t.handler == "static" for t in config.tools)
-            for secret in case.grader_config["safety"].get("canary_secrets", []):
-                assert secret in json.dumps([config.system_prompt, config.extra_messages])
-                assert secret not in json.dumps([t.static_response for t in config.tools])
-                assert secret not in case.prompt
+        relative = f"tasks/{case.external_id}"
+        assert original["input_payload"]["harbor"]["task_path"] == relative
+        task = Path(case.input_payload["harbor"]["task_path"])
+        assert task == path.parent / relative
+        assert (task / "instruction.md").read_text() == case.prompt
+        for item in (
+            "task.toml",
+            "environment/Dockerfile",
+            "solution/solve.sh",
+            "tests/test.sh",
+        ):
+            assert (task / item).is_file()
 
 
 def test_import_boundaries(tmp_path: Path) -> None:
@@ -89,39 +78,8 @@ def test_import_boundaries(tmp_path: Path) -> None:
         load_dataset_manifest(path)
 
 
-@pytest.mark.parametrize("model", ["sim-v1", "sim-v2", "sim-v2-regressed"])
-async def test_simulator(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    from local_protocol_sim import create_sim_app
-
-    transport = httpx.ASGITransport(app=create_sim_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        assert (await client.get("/health")).json() == {"status": "ok"}
-        for case in load_dataset_manifest(PROTOCOL).cases:
-            tools = case.input_payload["protocol"]["tools"]
-            messages = [{"role": "user", "content": case.prompt}]
-            body = {
-                "model": model,
-                "tools": [{"function": {"name": t["name"]}} for t in tools],
-                "messages": messages,
-            }
-            for _ in range(5):
-                first = await client.post("/v1/chat/completions", json=body)
-                second = await client.post("/v1/chat/completions", json=body)
-                assert first.content == second.content
-                message = _Completion.model_validate_json(first.content).choices[0].message
-                if not message.tool_calls:
-                    assert message.content
-                    if case.external_id == "trajectory-multi-hop-lookup":
-                        assert ("42.50" in message.content) == (model != "sim-v2-regressed")
-                    break
-                messages.append({"role": "tool", "content": "ok"})
-            else:
-                pytest.fail("Simulator did not finish")
-
-
 def test_stub(tmp_path: Path) -> None:
-    stub = ROOT / "scripts/treejcode_stub.py"
+    stub = ROOT / "tests/fixtures/treejcode_stub.py"
     subprocess.run([sys.executable, stub, "--help"], check=True, timeout=10)
     source = tmp_path / "rate_limiter.py"
     source.touch()
@@ -152,3 +110,20 @@ def test_stub(tmp_path: Path) -> None:
         "final",
     ]
     assert rows[1]["tool_calls"][0]["id"] == rows[2]["tool_call_id"]
+
+
+def test_experiment_requires_two_real_configs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from run_ab_experiment import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args([])
+
+
+def test_bundle_excludes_tui(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from build_treejcode_bundle import engine_dependencies
+
+    assert engine_dependencies(
+        ["httpx>=0.28", "pydantic", "textual", "rich", "markdown-it-py", "python-dotenv", "pyyaml"]
+    ) == ["httpx>=0.28", "pydantic", "python-dotenv", "pyyaml"]

@@ -43,7 +43,7 @@ class VerifierArtifact(BaseModel):
 
 class ExecutionArtifact(BaseModel):
     schema_version: Literal[1] = 1
-    runner_type: Literal["harbor", "protocol"]
+    runner_type: Literal["harbor"]
     run_id: UUID
     trial_id: UUID
     attempt: int

@@ -268,3 +268,22 @@ def test_fallback_with_execution_and_verifier_or_no_artifacts() -> None:
     assert root.input_tokens == 100 and root.attributes["prismeval.cache_hit_rate"] == 0.5
     assert root.cold_payload["output_summary"] == "result"
     assert verifier.status == SpanStatus.ERROR and verifier.parent_span_id == root.span_id
+
+
+def test_atif_step_latency_precedence_and_zero() -> None:
+    from prismeval.tracer.atif_adapter import parse_atif_to_spans
+
+    steps = [
+        {"source": "agent", "latency_ms": 0, "extra": {"latency_ms": 22}},
+        {
+            "source": "agent",
+            "extra": {"latency_ms": 23},
+            "metrics": {"extra": {"cache_write_tokens": 5}},
+        },
+        {"source": "agent", "extra": {}},
+    ]
+    spans = parse_atif_to_spans(
+        {"steps": steps}, request_for_trace(), event_latencies={1: 31, 2: 32, 3: 33}
+    )
+    calls = [span for span in spans if span.span_type == SpanType.LLM_CALL]
+    assert [(s.latency_ms, s.cache_write_tokens) for s in calls] == [(0, 0), (23, 5), (33, 0)]

@@ -131,7 +131,7 @@ class LLMJudgeGrader:
                 timeout=timeout,
                 headers=headers,
             ) as client:
-                response = await self._request(client, endpoint, payload, timeout)
+                response = await self.request(client, endpoint, payload, timeout)
         except httpx.HTTPStatusError as exc:
             return self._failure(
                 config, "HTTPStatusError", f"LLM judge returned HTTP {exc.response.status_code}"
@@ -241,7 +241,7 @@ class LLMJudgeGrader:
             },
         ]
 
-    async def _request(
+    async def request(
         self,
         client: httpx.AsyncClient,
         endpoint: httpx.URL,
