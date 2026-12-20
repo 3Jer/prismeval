@@ -17,6 +17,8 @@ CONCURRENCY     ?= 2
 PERMISSION_MODE ?= bypassPermissions
 PYTHON_VERSION  ?= 3.12
 PLATFORM        ?= manylinux2014_x86_64
+INCLUDE_PYTHON  ?= 1
+TIMEOUT         ?= 300
 PORT            ?= 8000
 
 REPORT          ?= real-coding
@@ -24,7 +26,7 @@ TARGET_DATASET  ?= coding-regression:v1
 RUBRIC          ?= 优先考虑正确性、边界条件处理与改动最小化
 
 .PHONY: help up down api web worker smoke-treejcode bundle config eval \
-        badcases promote ab diff gate pairwise \
+        sync-swebench badcases promote ab diff gate pairwise \
         check test-unit test-int test-docker test-web
 
 help: ## 显示所有常用命令说明
@@ -62,12 +64,15 @@ smoke-treejcode: ## 宿主机 5 秒冒烟验证 TreeJCode headless 模式与模�
 		--no-hooks --no-mcp --no-memory
 	@cat /tmp/tj-smoke/events.jsonl
 
+sync-swebench: ## 同步并导入 SWE-bench Verified 12 题子集
+	uv run python scripts/sync_harbor_subset.py
+
 bundle: ## 打包 TreeJCode headless 离线包到 $(BUNDLE)
 	uv run python scripts/build_treejcode_bundle.py \
 		--treejcode-dir $(TREEJCODE_DIR) \
 		--output $(BUNDLE) \
 		--python-version $(PYTHON_VERSION) \
-		--platform $(PLATFORM)
+		--platform $(PLATFORM) $(if $(filter 1,$(INCLUDE_PYTHON)),--include-python)
 
 config: ## 生成默认评测配置文件到 $(CONFIG)
 	@printf '{\n  "harbor": {\n    "agent": {\n      "env_from_host": [\n        "TREEJCODE_API_KEY",\n        "TREEJCODE_BASE_URL",\n        "TREEJCODE_PROVIDER",\n        "TREEJCODE_MODEL"\n      ],\n      "kwargs": {\n        "upload_bundle_path": "%s",\n        "extra_args": [\n          "--permission-mode", "%s",\n          "--no-hooks", "--no-mcp", "--no-memory"\n        ]\n      }\n    }\n  }\n}\n' "$(BUNDLE)" "$(PERMISSION_MODE)" > "$(CONFIG)"
@@ -84,6 +89,7 @@ eval: ## 跑一轮真实 TreeJCode 评测（自动检查离线包与配置）
 		--agent-version "$(VERSION)" \
 		--agent-config "@$(CONFIG)" \
 		--inline-worker \
+		--timeout-seconds $(TIMEOUT) \
 		--concurrency $(CONCURRENCY) \
 		--k $(K) \
 		--format json

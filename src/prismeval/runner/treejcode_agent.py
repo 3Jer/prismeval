@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import posixpath
 import shlex
+import tarfile
 from collections.abc import Sequence
 from math import fsum
 from pathlib import Path
@@ -17,6 +19,24 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import Metrics, Trajectory
 
 _FILE_OPERATION_TIMEOUT_SECONDS = 30
+
+
+def _bundle_has_runtime(bundle_path: Path) -> bool:
+    try:
+        with tarfile.open(bundle_path) as bundle:
+            found = False
+            for member in bundle:
+                if member.name == "bundle-manifest.json" and member.isfile():
+                    stream = bundle.extractfile(member)
+                    if stream is None:
+                        return False
+                    data = json.load(stream)
+                    return isinstance(data, dict) and data.get("has_runtime") is True
+                if member.name in {"runtime/bin/python3", "runtime/bin/python3.12"}:
+                    found = True
+            return found
+    except (tarfile.TarError, OSError, ValueError, EOFError):
+        return False
 
 
 def _metrics(usage: dict[str, Any]) -> Metrics:
@@ -163,7 +183,10 @@ class TreeJCodeHarborAgent(BaseAgent):
         upload_bundle_path: str | None = None,
         python_bin: str = "python3",
         target_cli_path: str = "/usr/local/bin/treejcode",
-        workspace_dir: str = "/workspace",
+        workspace_dir: str | None = None,
+        runtime_dir: str = "/opt/treejcode-runtime",
+        bundle_upload_timeout_sec: int = 120,
+        conda_env_bin: str | None = "/opt/miniconda3/envs/testbed/bin",
         extra_args: list[str] | None = None,
         command_timeout_sec: int | None = None,
         **kwargs: Any,
@@ -182,6 +205,9 @@ class TreeJCodeHarborAgent(BaseAgent):
         self._python_bin = python_bin
         self._target_cli_path = target_cli_path
         self._workspace_dir = workspace_dir
+        self._runtime_dir = runtime_dir
+        self._bundle_upload_timeout_sec = bundle_upload_timeout_sec
+        self._conda_env_bin = conda_env_bin
         self._extra_args = list(extra_args or [])
         self._command_timeout_sec = command_timeout_sec
 
@@ -194,23 +220,41 @@ class TreeJCodeHarborAgent(BaseAgent):
                 raise FileNotFoundError(f"TreeJCode bundle not found at {self._bundle}")
             archive = "/tmp/treejcode-bundle.tar.gz"
             wheels = "/tmp/treejcode-wheels"
+            standalone = await asyncio.to_thread(_bundle_has_runtime, self._bundle)
 
             async def execute(command: str) -> None:
                 result = await environment.exec(command, timeout_sec=90, user="root")
                 if result.return_code:
+                    detail = (result.stderr or result.stdout or "").strip()[:300]
                     raise RuntimeError(
-                        f"TreeJCode bundle setup exited with code {result.return_code}"
+                        f"TreeJCode bundle setup exited with code {result.return_code}: {detail}"
                     )
 
             try:
-                async with asyncio.timeout(_FILE_OPERATION_TIMEOUT_SECONDS):
+                async with asyncio.timeout(self._bundle_upload_timeout_sec):
                     await environment.upload_file(self._bundle, archive)
                 await execute(f"mkdir -m 700 {wheels}")
                 await execute(f"tar -xzf {archive} -C {wheels}")
+                python = self._python_bin
+                if standalone:
+                    runtime = self._runtime_dir
+                    await execute(shlex.join(["rm", "-rf", "--", runtime]))
+                    await execute(shlex.join(["mv", f"{wheels}/runtime", runtime]))
+                    python = posixpath.join(runtime, "bin/python3")
+                install = [python, "-m", "pip", "install"]
+                if standalone:
+                    install.append("--break-system-packages")
                 await execute(
-                    f"{shlex.quote(self._python_bin)} -m pip install --no-index "
-                    f"--find-links {wheels} --no-deps {wheels}/*.whl"
+                    f"{shlex.join(install)} --no-index --find-links {wheels} "
+                    f"--no-deps {wheels}/*.whl"
                 )
+                if standalone:
+                    target = self._target_cli_path
+                    await execute(shlex.join(["mkdir", "-p", "--", posixpath.dirname(target)]))
+                    binary = posixpath.join(runtime, "bin/treejcode")
+                    await execute(shlex.join(["ln", "-sf", "--", binary, target]))
+                    if self._cli_binary == "treejcode":
+                        self._cli_binary = target
             finally:
                 await execute(f"rm -rf -- {archive} {wheels}")
         if self._upload_cli_path is not None:
@@ -234,14 +278,35 @@ class TreeJCodeHarborAgent(BaseAgent):
                     f"TreeJCode install script exited with code {result.return_code}"
                 )
 
-    def _build_command(self, prompt_file: str, output_jsonl: str) -> str:
+    async def _resolve_workspace_dir(self, environment: BaseEnvironment) -> str:
+        if self._workspace_dir not in (None, "auto"):
+            return self._workspace_dir
+        result = await environment.exec("pwd", timeout_sec=30)
+        output = (result.stdout or "").strip()
+        if result.return_code == 0 and output:
+            return output.splitlines()[-1].strip()
+        return "/workspace"
+
+    async def _apply_conda_env(self, env: dict[str, str], environment: BaseEnvironment) -> None:
+        directory = self._conda_env_bin
+        if not directory or "PATH" in env:
+            return
+        probe = shlex.join(["sh", "-c", 'test -d "$1" && printf "%s" "$PATH"', "_", directory])
+        result = await environment.exec(probe, timeout_sec=30)
+        current = (result.stdout or "").strip()
+        if result.return_code == 0 and current:
+            if directory not in current.split(":"):
+                env["PATH"] = f"{directory}:{current}"
+            env.setdefault("CONDA_DEFAULT_ENV", posixpath.basename(posixpath.dirname(directory)))
+
+    def _build_command(self, prompt_file: str, output_jsonl: str, workspace_dir: str) -> str:
         """Build the default argv or interpolate the agent's shell template."""
         if self._command_template is not None:
             return self._command_template.format(
                 cli_binary=shlex.quote(self._cli_binary),
                 prompt_file=shlex.quote(prompt_file),
                 output_jsonl=shlex.quote(output_jsonl),
-                workspace_dir=shlex.quote(self._workspace_dir),
+                workspace_dir=shlex.quote(workspace_dir),
                 model_name=shlex.quote(self.model_name or ""),
                 extra_args=shlex.join(self._extra_args),
             )
@@ -253,7 +318,7 @@ class TreeJCodeHarborAgent(BaseAgent):
             "--output-jsonl",
             output_jsonl,
             "--cwd",
-            self._workspace_dir,
+            workspace_dir,
         ]
         if self.model_name is not None:
             args.extend(["--model", self.model_name])
@@ -280,11 +345,13 @@ class TreeJCodeHarborAgent(BaseAgent):
             async with asyncio.timeout(_FILE_OPERATION_TIMEOUT_SECONDS):
                 await environment.upload_file(host_prompt, container_prompt)
         events_mounted = environment.is_path_mounted(container_events, host_events)
-        env = self.extra_env
+        workspace_dir = await self._resolve_workspace_dir(environment)
+        env = dict(self.extra_env)
+        await self._apply_conda_env(env, environment)
         if self.model_name is not None:
             env["TREEJCODE_MODEL"] = self.model_name
         result = await environment.exec(
-            self._build_command(container_prompt, container_events),
+            self._build_command(container_prompt, container_events, workspace_dir),
             env=env,
             timeout_sec=self._command_timeout_sec,
         )

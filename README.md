@@ -54,8 +54,10 @@ L1  MySQL 8.4 (InnoDB) + ArtifactStore   状态、指标、索引与冷数据
 uv run python scripts/build_treejcode_bundle.py \
   --treejcode-dir /home/yefei/projects/treeJcode \
   --output /tmp/treejcode-bundle.tar.gz \
-  --python-version 3.12 --platform manylinux2014_x86_64
+  --python-version 3.12 --platform manylinux2014_x86_64 --include-python
 ```
+
+`make bundle` 默认启用 `--include-python`，从 uv 托管的 CPython 3.12 打包独立运行时。也可用 `--python-home /path/to/python` 指定含 `bin/python3` 和 pip 的 standalone 根目录。安装时容器会替换 `/opt/treejcode-runtime`，再将 `/usr/local/bin/treejcode` 链接到其中的 CLI。已有兼容 Python 和 pip 的镜像可用 `make bundle INCLUDE_PYTHON=0` 生成纯 wheel 包。
 
 ### 2. 在 Worker 所在终端准备配置
 
@@ -82,6 +84,24 @@ uv run --env-file /home/yefei/projects/treeJcode/.env prismeval run \
 ```
 
 已导出变量时可省略 `--env-file`。容器需要能访问模型地址。密钥只通过变量名引用，避免写入 agent_config、命令参数或报告。只有可信操作者才能提交任务、配置和离线包，Worker 可以解析宿主环境变量。测试用的 `mock` 和 `tests/fixtures/treejcode_stub.py` 不参与真实实验。
+
+#### 运行 SWE-bench Verified 精选子集
+
+[子集清单](benchmarks/swebench-verified-12/subset.json) 固定了 Harbor 的 Git 提交，覆盖 12 个仓库各一题。完成上面的服务初始化、独立运行时打包和配置后执行以下命令。同步需要访问 GitHub，首次评测还需拉取各题 Docker 镜像。
+
+```bash
+make sync-swebench
+make eval DATASET=swebench-verified-12:v1 NAME=treejcode-swe TIMEOUT=900 CONCURRENCY=1
+```
+
+同步只下载缺失任务，重复导入同名版本会跳过。可用 `--overwrite` 刷新本地任务。单题检查建议使用独立清单和 `--no-import`，以免用部分题目占用完整题集的版本号。
+
+```bash
+uv run python scripts/sync_harbor_subset.py --cases pallets__flask-5014 \
+  --manifest-out /tmp/flask-manifest.json --no-import
+```
+
+Agent 通过 `pwd` 自动识别工作目录，也可在 `agent.kwargs` 设置 `workspace_dir`。若容器存在 Conda testbed 环境，Agent 默认将其 bin 目录加入 PATH，供工具调用项目的 Python 和 pytest。显式指定 PATH 或设置 `"conda_env_bin": null` 可禁用探测。`make eval` 的单题超时默认 300 秒。
 
 ### 3. 从失败样本创建回归集
 

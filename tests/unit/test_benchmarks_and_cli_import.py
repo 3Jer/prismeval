@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -127,3 +128,101 @@ def test_bundle_excludes_tui(monkeypatch: pytest.MonkeyPatch) -> None:
     assert engine_dependencies(
         ["httpx>=0.28", "pydantic", "textual", "rich", "markdown-it-py", "python-dotenv", "pyyaml"]
     ) == ["httpx>=0.28", "pydantic", "python-dotenv", "pyyaml"]
+
+
+def test_verified_subset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import sync_harbor_subset as sync
+
+    spec = sync.load_subset_spec(sync.DEFAULT_SUBSET)
+    assert (spec.name, spec.version) == ("swebench-verified-12", "v1")
+    assert spec.source.git_commit_id == "86723674f04e4209ac479d0fb75d9d9f44b4377e"
+    assert len(spec.cases) == 12
+    tags = [tag for case in spec.cases for tag in case.tags]
+    assert len({tag for tag in tags if tag.startswith("repo:")}) == 12
+    assert [tags.count("difficulty:" + level) for level in ("easy", "medium", "hard")] == [4, 6, 2]
+    for key, schema in {
+        "outcome": _OutcomeConfig,
+        "trajectory": _TrajectoryConfig,
+        "efficiency": _EfficiencyConfig,
+        "safety": _SafetyConfig,
+    }.items():
+        config = spec.default_grader_config[key]
+        schema.model_validate(config)
+        assert set(config) <= schema.model_fields.keys()
+    for cases in ([], [spec.cases[0]] * 2):
+        with pytest.raises(ValueError):
+            sync.SubsetSpec.model_validate({**spec.model_dump(), "cases": cases})
+    with pytest.raises(ValueError, match="task_prefix"):
+        sync.SubsetSource(git_url="https://example.invalid")
+    with pytest.raises(SystemExit) as exc:
+        sync.main(["--cases", "unknown"])
+    assert exc.value.code == 2
+
+
+def test_subset_manifest_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import sync_harbor_subset as sync
+
+    spec = sync.load_subset_spec(sync.DEFAULT_SUBSET)
+    case = spec.cases[0]
+    case.title = None
+    case.grader_config = {"trajectory": {"max_turns": 17}}
+    subset = tmp_path / "subset.json"
+    subset.write_text(spec.model_dump_json())
+    task = tmp_path / "tasks" / case.external_id
+    for file in ("environment/Dockerfile", "tests/test.sh", "instruction.md", "task.toml"):
+        (task / file).parent.mkdir(parents=True, exist_ok=True)
+        (task / file).touch()
+    prompt = "\n  " + "a" * 270 + "\nDetails"
+    (task / "instruction.md").write_text(prompt)
+    config = task / "task.toml"
+    config.write_text('[metadata]\ntags=["swebench-verified","debugging"]')
+    assert sync.main(["--subset", str(subset), "--cases", case.external_id, "--no-import"]) == 0
+    body = json.loads((tmp_path / "manifest.json").read_text())
+    (row,) = body["cases"]
+    assert row["title"] == "a" * 256 and row["prompt"] == prompt
+    assert row["input_payload"]["harbor"]["task_path"] == "tasks/" + case.external_id
+    assert row["tags"] == [*case.tags, "debugging"]
+    assert row["grader_config"]["trajectory"] == {"max_turns": 17, "max_repeat_tool_calls": 5}
+    for section in ("agent", "environment", "verifier"):
+        config.write_text(f'[{section}]\nnetwork_mode="none"')
+        with pytest.raises(ValueError, match="network_mode"):
+            sync.validate_harbor_task_dir(task)
+    config.write_text("[[steps]]")
+    with pytest.raises(ValueError, match="Multi-step"):
+        sync.validate_harbor_task_dir(task)
+    (task / "tests/test.sh").unlink()
+    with pytest.raises(ValueError, match="test.sh"):
+        sync.validate_harbor_task_dir(task)
+
+
+def test_runtime_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from build_treejcode_bundle import add_standalone_runtime, should_include_runtime_path
+
+    for path in (
+        "EXTERNALLY-MANAGED",
+        "test/a",
+        "idlelib/a",
+        "tkinter/a",
+        "__pycache__/a",
+        "turtledemo/a",
+        "x.pyc",
+        "x.pyo",
+        "config-3.12/libpython.a",
+    ):
+        assert not should_include_runtime_path(Path("lib/python3.12") / path)
+    home = tmp_path / "python"
+    (home / "bin").mkdir(parents=True)
+    binary = home / "bin/python3.12"
+    binary.touch(mode=0o755)
+    (home / "bin/python3").symlink_to(binary.name)
+    (home / "EXTERNALLY-MANAGED").touch()
+    archive = tmp_path / "runtime.tar"
+    with tarfile.open(archive, "w") as bundle:
+        add_standalone_runtime(bundle, home)
+    with tarfile.open(archive) as bundle:
+        assert bundle.getmember("runtime/bin/python3").issym()
+        assert bundle.getmember("runtime/bin/python3.12").mode & 0o111
+        assert "runtime/EXTERNALLY-MANAGED" not in bundle.getnames()

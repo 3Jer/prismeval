@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+import tarfile
 import warnings
 from pathlib import Path
 from typing import Any
@@ -290,3 +291,87 @@ def test_atif_precise_metrics(key: str) -> None:
     assert step.metrics.extra["cache_write_tokens"] == 42
     assert step.observation.results[0].extra == {"latency_ms": 12, "is_error": False}
     assert trajectory.steps[2].extra is None
+
+
+async def test_runtime_install(tmp_path: Path) -> None:
+    package = tmp_path / "bundle.tar.gz"
+    manifest = tmp_path / "bundle-manifest.json"
+    manifest.write_text('{"has_runtime":true}')
+    with tarfile.open(package, "w:gz") as bundle:
+        bundle.add(manifest, arcname=manifest.name)
+    env = FakeEnvironment()
+    agent = treejcode_agent.TreeJCodeHarborAgent(tmp_path, upload_bundle_path=str(package))
+    await agent.setup(env)
+    commands = [args for args, _ in env.commands]
+    runtime = "/opt/treejcode-runtime"
+    assert commands[2:4] == [
+        ["rm", "-rf", "--", runtime],
+        ["mv", "/tmp/treejcode-wheels/runtime", runtime],
+    ]
+    assert commands[4] == [
+        runtime + "/bin/python3",
+        "-m",
+        "pip",
+        "install",
+        "--break-system-packages",
+        "--no-index",
+        "--find-links",
+        "/tmp/treejcode-wheels",
+        "--no-deps",
+        "/tmp/treejcode-wheels/*.whl",
+    ]
+    assert commands[5:7] == [
+        ["mkdir", "-p", "--", "/usr/local/bin"],
+        ["ln", "-sf", "--", runtime + "/bin/treejcode", "/usr/local/bin/treejcode"],
+    ]
+    assert commands[-1][-2:] == ["/tmp/treejcode-bundle.tar.gz", "/tmp/treejcode-wheels"]
+    assert all(opts["user"] == "root" and "env" not in opts for _, opts in env.commands)
+
+
+def test_runtime_detection_without_manifest_and_explicit_false(tmp_path: Path) -> None:
+    package = tmp_path / "runtime.tar"
+    with tarfile.open(package, "w") as bundle:
+        bundle.addfile(tarfile.TarInfo("runtime/bin/python3.12"))
+    assert treejcode_agent._bundle_has_runtime(package)
+    manifest = tmp_path / "bundle-manifest.json"
+    manifest.write_text('{"has_runtime": false}')
+    with tarfile.open(package, "a") as bundle:
+        bundle.add(manifest, arcname=manifest.name)
+    assert not treejcode_agent._bundle_has_runtime(package)
+
+
+class TestbedEnvironment(FakeEnvironment):
+    __test__ = False
+
+    async def exec(self, command: str, **kwargs: Any) -> treejcode_agent.ExecResult:
+        result = await super().exec(command, **kwargs)
+        if command == "pwd":
+            result.stdout = "welcome\n/testbed\n"
+        elif command.startswith("sh -c"):
+            result.stdout = "/usr/local/bin:/usr/bin"
+        return result
+
+
+async def test_auto_workspace_and_conda(tmp_path: Path) -> None:
+    env = TestbedEnvironment(events=[])
+    agent = treejcode_agent.TreeJCodeHarborAgent(tmp_path)
+    await agent.run("prompt", env, treejcode_agent.AgentContext())
+    args, options = env.commands[-1]
+    assert args[args.index("--cwd") + 1] == "/testbed"
+    assert options["env"] == {
+        "PATH": "/opt/miniconda3/envs/testbed/bin:/usr/local/bin:/usr/bin",
+        "CONDA_DEFAULT_ENV": "testbed",
+    }
+    assert "PATH" not in agent.extra_env
+    assert await agent._resolve_workspace_dir(FakeEnvironment()) == "/workspace"
+
+
+@pytest.mark.parametrize("directory,extra", [(None, {}), ("/env/bin", {"PATH": "/custom"})])
+async def test_skip_probes(tmp_path: Path, directory: str | None, extra: dict[str, str]) -> None:
+    env = TestbedEnvironment(events=[])
+    agent = treejcode_agent.TreeJCodeHarborAgent(
+        tmp_path, workspace_dir="/app", extra_env=extra, conda_env_bin=directory
+    )
+    await agent.run("prompt", env, treejcode_agent.AgentContext())
+    assert [args[0] for args, _ in env.commands] == ["mkdir", "treejcode"]
+    assert env.commands[-1][1]["env"] == extra

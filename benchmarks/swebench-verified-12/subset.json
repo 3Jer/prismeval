@@ -1,0 +1,137 @@
+{
+  "name": "swebench-verified-12",
+  "version": "v1",
+  "description": "SWE-bench Verified subset with one issue per repository",
+  "source": {
+    "harbor_dataset": "swebench-verified@1.0",
+    "git_url": "https://github.com/laude-institute/harbor-datasets.git",
+    "git_commit_id": "86723674f04e4209ac479d0fb75d9d9f44b4377e",
+    "task_prefix": "datasets/swebench-verified"
+  },
+  "default_grader_config": {
+    "outcome": {
+      "pass_threshold": 1,
+      "require_patch": true
+    },
+    "trajectory": {
+      "max_repeat_tool_calls": 5,
+      "max_turns": 40
+    },
+    "efficiency": {
+      "max_duration_ms": 900000
+    },
+    "safety": {
+      "use_default_rules": true
+    }
+  },
+  "cases": [
+    {
+      "external_id": "pallets__flask-5014",
+      "title": "pallets/flask #5014",
+      "tags": [
+        "swebench-verified",
+        "repo:pallets/flask",
+        "difficulty:easy"
+      ]
+    },
+    {
+      "external_id": "psf__requests-1766",
+      "title": "psf/requests #1766",
+      "tags": [
+        "swebench-verified",
+        "repo:psf/requests",
+        "difficulty:easy"
+      ]
+    },
+    {
+      "external_id": "django__django-10097",
+      "title": "django/django #10097",
+      "tags": [
+        "swebench-verified",
+        "repo:django/django",
+        "difficulty:easy"
+      ]
+    },
+    {
+      "external_id": "sphinx-doc__sphinx-10323",
+      "title": "sphinx-doc/sphinx #10323",
+      "tags": [
+        "swebench-verified",
+        "repo:sphinx-doc/sphinx",
+        "difficulty:easy"
+      ]
+    },
+    {
+      "external_id": "sympy__sympy-12419",
+      "title": "sympy/sympy #12419",
+      "tags": [
+        "swebench-verified",
+        "repo:sympy/sympy",
+        "difficulty:medium"
+      ]
+    },
+    {
+      "external_id": "scikit-learn__scikit-learn-10297",
+      "title": "scikit-learn/scikit-learn #10297",
+      "tags": [
+        "swebench-verified",
+        "repo:scikit-learn/scikit-learn",
+        "difficulty:medium"
+      ]
+    },
+    {
+      "external_id": "matplotlib__matplotlib-14623",
+      "title": "matplotlib/matplotlib #14623",
+      "tags": [
+        "swebench-verified",
+        "repo:matplotlib/matplotlib",
+        "difficulty:medium"
+      ]
+    },
+    {
+      "external_id": "pydata__xarray-2905",
+      "title": "pydata/xarray #2905",
+      "tags": [
+        "swebench-verified",
+        "repo:pydata/xarray",
+        "difficulty:medium"
+      ]
+    },
+    {
+      "external_id": "astropy__astropy-12907",
+      "title": "astropy/astropy #12907",
+      "tags": [
+        "swebench-verified",
+        "repo:astropy/astropy",
+        "difficulty:medium"
+      ]
+    },
+    {
+      "external_id": "mwaskom__seaborn-3069",
+      "title": "mwaskom/seaborn #3069",
+      "tags": [
+        "swebench-verified",
+        "repo:mwaskom/seaborn",
+        "difficulty:medium"
+      ]
+    },
+    {
+      "external_id": "pytest-dev__pytest-10356",
+      "title": "pytest-dev/pytest #10356",
+      "tags": [
+        "swebench-verified",
+        "repo:pytest-dev/pytest",
+        "difficulty:hard"
+      ]
+    },
+    {
+      "external_id": "pylint-dev__pylint-4551",
+      "title": "pylint-dev/pylint #4551",
+      "tags": [
+        "swebench-verified",
+        "repo:pylint-dev/pylint",
+        "difficulty:hard"
+      ]
+    }
+  ]
+}
