@@ -38,3 +38,7 @@ Thumbs.db
 # Generated A/B reports
 docs/reports/*
 !docs/reports/.gitkeep
+
+# Synced external Harbor benchmark tasks and generated manifests
+benchmarks/swebench-verified-12/tasks/
+benchmarks/swebench-verified-12/manifest.json
