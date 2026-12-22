@@ -331,6 +331,7 @@ def test_capability_subset_matrix_and_local_tasks(monkeypatch: pytest.MonkeyPatc
 
     assert len(cells) == 36 and all(count == 1 for count in cells.values())
     assert local_count == 3
+    assert spec.default_grader_config["efficiency"]["max_tokens"] == 800000
 
 
 def test_multi_source_sync_and_emit_splits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
