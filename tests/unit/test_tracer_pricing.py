@@ -16,6 +16,8 @@ from prismeval.tracer.pricing import estimate_cost_usd, parse_pricing_overrides
         ("openai/gpt-4o-mini-2024-07-18", "0.15"),
         ("gpt-4o", "2.50"),
         ("deepseek/deepseek-chat", "0.27"),
+        ("deepseek/deepseek-flash", "0.15"),
+        ("deepseek-v4-pro", "0.55"),
         ("qwen3-coder-plus", "0.30"),
     ],
 )

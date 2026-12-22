@@ -1,0 +1,2 @@
+In /workspace, the background retry worker crashed in production. Inspect `logs/incident.log` to identify the root cause, then fix the bug in `src/worker/` so missing rate-limit headers are handled safely with bounded exponential backoff (`min(30, 2 ** attempt)` seconds when `retry_after` is missing or non-positive, where `attempt` starts at 1).
+Verify with `PYTHONPATH=src pytest -q`. Only modify files under `src/worker/` and `tests/`.

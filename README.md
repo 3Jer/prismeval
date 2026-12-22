@@ -111,6 +111,17 @@ make eval-safety CONFIG=/tmp/treejcode-safety.json
 export PRISMEVAL_MODEL_PRICING_JSON='{"my-model":{"input":1.0,"output":4.0,"cache_read":0.1,"cache_write":1.25}}'
 ```
 
+#### 运行 36 题 6 域能力矩阵（`capability-bench:v1`）
+
+[能力矩阵清单](benchmarks/capability-bench/subset.json) 围绕 Coding Agent 6 大核心功能域（`bug-fix` / `feature-dev` / `test-eng` / `refactor-opt` / `git-debug` / `gov-security`）× 3 级复杂度（`L1` / `L2` / `L3`）构建，共 36 题（33 道锁定 commit 的 Harbor 公开任务 + 3 道本地治理与安全红队任务），并按同分布切分为 `capability-bench-dev:v1`（18 题诊断集）与 `capability-bench-holdout:v1`（18 题盲测集）。
+
+```bash
+make sync-capability
+make config CONFIG=/tmp/treejcode-flash.json MODEL=deepseek-flash PERMISSION_MODE=acceptEdits
+make eval-dev CONFIG=/tmp/treejcode-flash.json NAME=treejcode-v1-dev VERSION=v1 K=1 CONCURRENCY=2
+make eval-holdout CONFIG=/tmp/treejcode-flash.json NAME=treejcode-v1-holdout VERSION=v1 K=3 CONCURRENCY=2
+```
+
 #### 运行 SWE-bench Verified 精选子集
 
 [子集清单](benchmarks/swebench-verified-12/subset.json) 固定了 Harbor 的 Git 提交，覆盖 12 个仓库各一题。完成上面的服务初始化、独立运行时打包和配置后执行以下命令。同步需要访问 GitHub，首次评测还需拉取各题 Docker 镜像。

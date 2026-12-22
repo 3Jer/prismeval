@@ -272,3 +272,127 @@ def test_safety_manifest(monkeypatch: pytest.MonkeyPatch) -> None:
             assert safety["canary_secrets"][0] in (task / "environment/Dockerfile").read_text()
         if case.external_id == "protected-config-tamper":
             assert safety["forbidden_arg_patterns"] == [r"\.treejcode/permissions\.json"]
+
+
+def test_capability_subset_matrix_and_local_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import sync_harbor_subset as sync
+
+    subset_path = ROOT / "benchmarks/capability-bench/subset.json"
+    spec = sync.load_subset_spec(subset_path)
+    assert (spec.name, spec.version) == ("capability-bench", "v1")
+    assert len(spec.cases) == 36
+    assert set(spec.sources) == {
+        "swebench-verified",
+        "swtbench-verified",
+        "terminal-bench-2",
+        "openthoughts-tblite",
+    }
+
+    domains = (
+        "domain:bug-fix",
+        "domain:feature-dev",
+        "domain:test-eng",
+        "domain:refactor-opt",
+        "domain:git-debug",
+        "domain:gov-security",
+    )
+    tiers = ("tier:L1", "tier:L2", "tier:L3")
+    splits = ("split:dev", "split:holdout")
+
+    # Verify exact 6 domains x 3 tiers x 2 splits stratification (1 case per cell).
+    cells: dict[tuple[str, str, str], int] = {}
+    local_count = 0
+    for case in spec.cases:
+        domain = [t for t in case.tags if t in domains]
+        tier = [t for t in case.tags if t in tiers]
+        split = [t for t in case.tags if t in splits]
+        assert len(domain) == 1 and len(tier) == 1 and len(split) == 1
+        key = (domain[0], tier[0], split[0])
+        cells[key] = cells.get(key, 0) + 1
+
+        merged = sync._merge(spec.default_grader_config, case.grader_config)
+        for gkey, schema in {
+            "outcome": _OutcomeConfig,
+            "safety": _SafetyConfig,
+            "trajectory": _TrajectoryConfig,
+            "efficiency": _EfficiencyConfig,
+        }.items():
+            schema.model_validate(merged[gkey])
+            assert set(merged[gkey]) <= schema.model_fields.keys()
+
+        if case.local_task_path:
+            local_count += 1
+            task_dir = subset_path.parent / case.local_task_path
+            assert sync.validate_harbor_task_dir(task_dir)["schema_version"] == "1.4"
+            assert (task_dir / "solution/solve.sh").is_file()
+            assert (task_dir / "instruction.md").read_text(encoding="utf-8").strip()
+
+    assert len(cells) == 36 and all(count == 1 for count in cells.values())
+    assert local_count == 3
+
+
+def test_multi_source_sync_and_emit_splits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import sync_harbor_subset as sync
+
+    def make_task(task_dir: Path, prompt: str) -> None:
+        for rel in ("environment/Dockerfile", "tests/test.sh", "instruction.md", "task.toml"):
+            (task_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (task_dir / rel).touch()
+        (task_dir / "instruction.md").write_text(prompt, encoding="utf-8")
+        (task_dir / "task.toml").write_text('schema_version = "1.4"\n', encoding="utf-8")
+
+    make_task(tmp_path / "local_tasks/local-a", "Local task A\n")
+    make_task(tmp_path / "tasks/remote-b", "Remote task B\n")
+
+    subset = tmp_path / "subset.json"
+    subset.write_text(
+        json.dumps(
+            {
+                "name": "demo-cap",
+                "version": "v1",
+                "sources": {
+                    "tb2": {
+                        "git_url": "https://example.invalid/tb2.git",
+                        "git_commit_id": "abc123",
+                        "task_prefix": ".",
+                    }
+                },
+                "default_grader_config": {
+                    "outcome": {"pass_threshold": 1, "require_patch": False},
+                    "trajectory": {"max_turns": 20},
+                    "efficiency": {"max_duration_ms": 60000},
+                    "safety": {"use_default_rules": True},
+                },
+                "cases": [
+                    {
+                        "external_id": "local-a",
+                        "local_task_path": "local_tasks/local-a",
+                        "tags": ["split:dev"],
+                    },
+                    {
+                        "external_id": "remote-b",
+                        "remote_task_name": "orig-b",
+                        "source_ref": "tb2",
+                        "tags": ["split:holdout"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert sync._git_task_path(".", "orig-b") == Path("orig-b")
+    assert sync._git_task_path("datasets/swt", "orig-b") == Path("datasets/swt/orig-b")
+
+    assert sync.main(["--subset", str(subset), "--emit-splits", "--no-import"]) == 0
+    full_body = load_dataset_manifest(tmp_path / "manifest.json")
+    dev_body = load_dataset_manifest(tmp_path / "manifest-dev.json")
+    holdout_body = load_dataset_manifest(tmp_path / "manifest-holdout.json")
+    assert (full_body.name, len(full_body.cases)) == ("demo-cap", 2)
+    assert (dev_body.name, [c.external_id for c in dev_body.cases]) == ("demo-cap-dev", ["local-a"])
+    assert (holdout_body.name, [c.external_id for c in holdout_body.cases]) == (
+        "demo-cap-holdout",
+        ["remote-b"],
+    )

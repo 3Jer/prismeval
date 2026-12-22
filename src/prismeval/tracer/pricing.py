@@ -51,6 +51,8 @@ DEFAULT_MODEL_PRICING: dict[str, ModelPrice] = {
     "o3-mini": ModelPrice(Decimal("1.10"), Decimal("4.40"), Decimal("0.55")),
     "deepseek-chat": ModelPrice(Decimal("0.27"), Decimal("1.10"), Decimal("0.07")),
     "deepseek-reasoner": ModelPrice(Decimal("0.55"), Decimal("2.19"), Decimal("0.14")),
+    "deepseek-flash": ModelPrice(Decimal("0.15"), Decimal("0.60"), Decimal("0.005")),
+    "deepseek-v4-pro": ModelPrice(Decimal("0.55"), Decimal("2.20"), Decimal("0.05")),
     "qwen3-coder": ModelPrice(Decimal("0.30"), Decimal("1.20"), Decimal("0.06")),
 }
 
