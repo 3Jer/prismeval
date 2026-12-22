@@ -330,6 +330,64 @@ async def test_treejcode_argument_errors(context: GradeContext, output: str | No
     assert (await TrajectoryGrader().evaluate(context)).failure_tag == "ToolArgError"
 
 
+async def test_trajectory_ignores_shell_subprocess_errors_for_arg_error_detection(
+    context: GradeContext,
+) -> None:
+    from prismeval.grader.trajectory import TrajectoryGrader
+
+    await add_span(
+        context,
+        SpanType.TOOL_CALL,
+        {
+            "arguments": {"command": "python3 -c 'import json; json.loads(\"\")'"},
+            "output": (
+                "/bin/sh: 1: curl: not found\n"
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)\n"
+                "ValidationError: missing required field"
+            ),
+            "is_error": True,
+        },
+        tool_name="Bash",
+        status=SpanStatus.ERROR,
+    )
+    await add_span(
+        context,
+        SpanType.TOOL_CALL,
+        {"arguments": {"command": "pytest -q"}, "output": "1 passed", "is_error": False},
+        tool_name="Bash",
+        status=SpanStatus.OK,
+    )
+    item = await TrajectoryGrader().evaluate(context)
+    assert item.passed
+    assert item.details["tool_arg_error_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("output", "attrs"),
+    [
+        ("Invalid parameters for Bash: missing required field 'command'", {}),
+        ("Tool arguments must be a valid JSON object", {}),
+        ("Command rejected", {"prismeval.error_kind": "tool_arg_error"}),
+    ],
+)
+async def test_trajectory_still_detects_real_shell_arg_errors(
+    context: GradeContext, output: str, attrs: dict[str, str]
+) -> None:
+    from prismeval.grader.trajectory import TrajectoryGrader
+
+    await add_span(
+        context,
+        SpanType.TOOL_CALL,
+        {"arguments": {}, "output": output, "is_error": True},
+        tool_name="Bash",
+        status=SpanStatus.ERROR,
+        attributes=attrs,
+    )
+    item = await TrajectoryGrader().evaluate(context)
+    assert item.failure_tag == "ToolArgError"
+    assert item.details["tool_arg_error_count"] == 1
+
+
 @pytest.mark.parametrize("action", ["repeat", "errors", "WriteFile", "EditFile", "Bash", "new"])
 async def test_stalled_turns(context: GradeContext, action: str) -> None:
     from prismeval.grader.trajectory import TrajectoryGrader

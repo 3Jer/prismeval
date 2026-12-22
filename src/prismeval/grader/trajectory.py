@@ -20,6 +20,11 @@ _ARG_ERROR = re.compile(
     r"|must be of type|must be one of|must be at least|must be at most|expected an object",
     re.IGNORECASE,
 )
+_SHELL_ARG_ERROR = re.compile(
+    r"^\s*(?:invalid parameters?\s+for\b|tool arguments must be a valid json object\b)",
+    re.IGNORECASE,
+)
+_SHELL_TOOLS = {"Bash", "bash", "shell", "terminal", "run_command"}
 _ACTIVITY_TYPES = {SpanType.TOOL_CALL, SpanType.SUBAGENT, SpanType.COMPACT_EVENT}
 _MUTATING_TOOLS = {"WriteFile", "EditFile", "write_file", "edit_file", "apply_patch"}
 _READ_ONLY_TOOLS = {
@@ -174,11 +179,12 @@ class TrajectoryGrader:
                     )
                 )
             error_kind = span.attributes.get("prismeval.error_kind") or payload.get("error_kind")
+            output_pattern = _SHELL_ARG_ERROR if span.tool_name in _SHELL_TOOLS else _ARG_ERROR
             if (
                 error_kind == "tool_arg_error"
                 or isinstance(args, str)
                 or (isinstance(args, dict) and "_raw" in args)
-                or (is_error and _ARG_ERROR.search(str(payload.get("output", ""))))
+                or (is_error and output_pattern.search(str(payload.get("output", ""))))
             ):
                 arg_errors.append(span.span_id)
 

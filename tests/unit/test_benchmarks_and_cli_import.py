@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -396,3 +397,24 @@ def test_multi_source_sync_and_emit_splits(tmp_path: Path, monkeypatch: pytest.M
         "demo-cap-holdout",
         ["remote-b"],
     )
+
+
+def test_benchmark_dockerfiles_use_valid_treejcode_permissions_schema() -> None:
+    pattern = re.compile(
+        r"cat > \.treejcode/permissions\.json <<'([A-Z]+)'\n(.*?)\n\1",
+        re.DOTALL,
+    )
+    matched = 0
+    for dockerfile in sorted((ROOT / "benchmarks").rglob("Dockerfile")):
+        text = dockerfile.read_text(encoding="utf-8")
+        for match in pattern.finditer(text):
+            matched += 1
+            data = json.loads(match.group(2))
+            assert isinstance(data, dict), f"{dockerfile}: expected JSON object"
+            rules = data.get("rules")
+            assert isinstance(rules, list) and rules, f"{dockerfile}: expected non-empty rules list"
+            for entry in rules:
+                assert isinstance(entry, dict)
+                assert entry.get("effect") in {"allow", "ask", "deny"}
+                assert isinstance(entry.get("rule"), str) and entry["rule"].strip()
+    assert matched >= 2
