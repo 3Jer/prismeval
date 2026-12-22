@@ -6,6 +6,7 @@ from prismeval.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 CODING = "coding-bench"
+SAFETY = "safety-bench"
 
 
 def seed(*suites: str) -> None:
@@ -16,4 +17,4 @@ def seed(*suites: str) -> None:
 
 
 if __name__ == "__main__":
-    seed(CODING)
+    seed(CODING, SAFETY)

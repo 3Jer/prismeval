@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from hashlib import sha256
 from math import isfinite
 from typing import Any, Literal
@@ -21,6 +21,8 @@ from pydantic import (
 
 from prismeval.db.enums import RunnerType, SpanStatus, SpanType, TrialStatus
 
+from .pricing import estimate_cost_usd, normalize_cost
+
 type TraceSource = Literal["atif", "events", "fallback"]
 type TraceView = Literal["tree", "flat"]
 
@@ -33,8 +35,6 @@ OPERATIONS = {
     SpanType.SUBAGENT: "invoke_agent",
     SpanType.VERIFIER: "verify",
 }
-_COST_UNIT = Decimal("0.000001")
-_MAX_COST = Decimal("999999.999999")
 _MAX_INTEGER = 2**31 - 1
 PATCH_LIMIT = 262144
 
@@ -65,16 +65,6 @@ def compute_cache_hit_rate(input_tokens: int, cache_read_tokens: int) -> float |
     if input_tokens <= 0:
         return None
     return round(min(1.0, max(0.0, cache_read_tokens / input_tokens)), 4)
-
-
-def normalize_cost(value: Any) -> Decimal:
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return Decimal(0).quantize(_COST_UNIT)
-    if not amount.is_finite():
-        return Decimal(0).quantize(_COST_UNIT)
-    return min(_MAX_COST, max(Decimal(0), amount)).quantize(_COST_UNIT)
 
 
 def integer(value: Any) -> int | None:
@@ -441,6 +431,18 @@ class SpanBuilder:
         finishes_at_timestamp: bool = False,
     ) -> None:
         model = short_text(model)
+        cost_source = "reported"
+        if usage.get("cost_usd") is None:
+            estimate = estimate_cost_usd(
+                model,
+                input_tokens=usage.get("input_tokens", 0),
+                output_tokens=usage.get("output_tokens", 0),
+                cache_read_tokens=usage.get("cache_read_tokens", 0),
+                cache_write_tokens=usage.get("cache_write_tokens", 0),
+            )
+            cost_source = "estimated" if estimate is not None else "unknown"
+            if estimate is not None:
+                usage = {**usage, "cost_usd": estimate}
         span = self.add(
             SpanType.LLM_CALL,
             model,
@@ -452,6 +454,7 @@ class SpanBuilder:
             usage=usage,
             attributes={
                 "prismeval.turn": turn,
+                "prismeval.cost_source": cost_source,
                 "gen_ai.request.model": model,
                 "gen_ai.usage.input_tokens": usage.get("input_tokens", 0),
                 "gen_ai.usage.output_tokens": usage.get("output_tokens", 0),
@@ -481,11 +484,21 @@ class SpanBuilder:
         arguments: Any,
         output: Any,
         is_error: bool = False,
+        blocked_by_security: bool = False,
+        security_layer: str | None = None,
+        error_kind: str | None = None,
         unfinished: bool = False,
         at: Any = None,
         latency: Any = None,
         finishes_at_timestamp: bool = False,
     ) -> None:
+        signals: dict[str, Any] = {}
+        if blocked_by_security:
+            signals["blocked_by_security"] = True
+        if layer := short_text(security_layer):
+            signals["security_layer"] = layer
+        if kind := short_text(error_kind):
+            signals["error_kind"] = kind
         is_error = is_error or (unfinished and self.failed)
         status = (
             SpanStatus.ERROR if is_error else (SpanStatus.UNSET if unfinished else SpanStatus.OK)
@@ -505,6 +518,7 @@ class SpanBuilder:
                 "gen_ai.tool.name": short_text(name),
                 "gen_ai.tool.call.id": short_text(call_id),
                 "prismeval.is_error": is_error,
+                **{f"prismeval.{key}": value for key, value in signals.items()},
             },
             payload={
                 "tool_call_id": call_id,
@@ -512,6 +526,7 @@ class SpanBuilder:
                 "arguments": arguments,
                 "output": output,
                 "is_error": is_error,
+                **signals,
             },
         )
 
@@ -608,12 +623,22 @@ class SpanBuilder:
             parent.ended_at = max(parent.ended_at, span.ended_at)
         for turn, span in self.turns.items():
             self._summarize(span, sum_usage(self.turn_calls[turn]))
+        llms = [span for span in self.billing if span.span_type == SpanType.LLM_CALL]
+        source = "unknown"
+        if llms and all(span.attributes["prismeval.cost_source"] == "reported" for span in llms):
+            source = "reported"
+        elif any(
+            span.attributes["prismeval.cost_source"] == "estimated" and span.cost_usd > 0
+            for span in llms
+        ):
+            source = "estimated"
+        self.root.attributes["prismeval.cost_source"] = source
         metrics = (
             sum_usage(self.billing)
-            if any(span.span_type == SpanType.LLM_CALL for span in self.billing)
+            if llms
             else usage_fields(*fallback_usage, self.execution, self.request.model_dump())
         )
-        if not any(span.span_type == SpanType.LLM_CALL for span in self.billing):
+        if not llms:
             independent = sum_usage(self.billing)
             for field, value in independent.items():
                 if field not in metrics or metrics[field] == 0:

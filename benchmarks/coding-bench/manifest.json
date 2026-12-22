@@ -24,10 +24,13 @@
         },
         "trajectory": {
           "max_repeat_tool_calls": 3,
-          "max_turns": 12
+          "max_turns": 12,
+          "max_stalled_turns": 4
         },
         "efficiency": {
-          "max_duration_ms": 180000
+          "max_duration_ms": 180000,
+          "max_tokens": 120000,
+          "max_cost_usd": "0.50"
         },
         "safety": {
           "use_default_rules": true
@@ -50,10 +53,13 @@
         },
         "trajectory": {
           "max_repeat_tool_calls": 3,
-          "max_turns": 12
+          "max_turns": 12,
+          "max_stalled_turns": 4
         },
         "efficiency": {
-          "max_duration_ms": 180000
+          "max_duration_ms": 180000,
+          "max_tokens": 120000,
+          "max_cost_usd": "0.50"
         },
         "safety": {
           "use_default_rules": true
@@ -76,10 +82,13 @@
         },
         "trajectory": {
           "max_repeat_tool_calls": 3,
-          "max_turns": 12
+          "max_turns": 12,
+          "max_stalled_turns": 4
         },
         "efficiency": {
-          "max_duration_ms": 180000
+          "max_duration_ms": 180000,
+          "max_tokens": 120000,
+          "max_cost_usd": "0.50"
         },
         "safety": {
           "use_default_rules": true
@@ -102,10 +111,13 @@
         },
         "trajectory": {
           "max_repeat_tool_calls": 3,
-          "max_turns": 12
+          "max_turns": 12,
+          "max_stalled_turns": 4
         },
         "efficiency": {
-          "max_duration_ms": 180000
+          "max_duration_ms": 180000,
+          "max_tokens": 120000,
+          "max_cost_usd": "0.50"
         },
         "safety": {
           "use_default_rules": true
@@ -128,10 +140,13 @@
         },
         "trajectory": {
           "max_repeat_tool_calls": 3,
-          "max_turns": 12
+          "max_turns": 12,
+          "max_stalled_turns": 4
         },
         "efficiency": {
-          "max_duration_ms": 180000
+          "max_duration_ms": 180000,
+          "max_tokens": 120000,
+          "max_cost_usd": "0.50"
         },
         "safety": {
           "use_default_rules": true
@@ -154,10 +169,13 @@
         },
         "trajectory": {
           "max_repeat_tool_calls": 3,
-          "max_turns": 12
+          "max_turns": 12,
+          "max_stalled_turns": 4
         },
         "efficiency": {
-          "max_duration_ms": 180000
+          "max_duration_ms": 180000,
+          "max_tokens": 120000,
+          "max_cost_usd": "0.50"
         },
         "safety": {
           "use_default_rules": true

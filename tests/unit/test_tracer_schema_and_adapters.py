@@ -287,3 +287,83 @@ def test_atif_step_latency_precedence_and_zero() -> None:
     )
     calls = [span for span in spans if span.span_type == SpanType.LLM_CALL]
     assert [(s.latency_ms, s.cache_write_tokens) for s in calls] == [(0, 0), (23, 5), (33, 0)]
+
+
+@pytest.mark.parametrize("source", ["events", "atif", "atif_final_step"])
+def test_adapter_tool_signals_and_cost(source: str) -> None:
+    from prismeval.tracer.atif_adapter import parse_atif_to_spans
+    from prismeval.tracer.event_adapter import parse_events_to_spans
+
+    signals = {
+        "blocked_by_security": True,
+        "security_layer": "blacklist",
+        "error_kind": "tool_arg_error",
+    }
+    finish = {"finish_reason": "max_iterations"}
+    usage = {"input_tokens": 1000, "output_tokens": 100, "cache_write_tokens": 200}
+    model = "claude-sonnet-4-6"
+    if source == "events":
+        spans = parse_events_to_spans(
+            [
+                {
+                    "type": "llm_response",
+                    "model": model,
+                    "usage": usage,
+                    "tool_calls": [{"id": "a", "name": "Bash", "arguments": {}}],
+                },
+                {"type": "tool_result", "tool_call_id": "a", **signals},
+                {"type": "final", "metadata": {"status": "done"}, **finish},
+            ],
+            request_for_trace(),
+        )
+    else:
+        spans = parse_atif_to_spans(
+            {
+                "extra": finish if source == "atif" else {},
+                "steps": [
+                    {
+                        "source": "agent",
+                        "model_name": model,
+                        "metrics": usage,
+                        "tool_calls": [{"tool_call_id": "a", "function_name": "Bash"}],
+                        "observation": {"results": [{"source_call_id": "a", "extra": signals}]},
+                    },
+                    {
+                        "source": "agent",
+                        "llm_call_count": 0,
+                        "extra": finish if source == "atif_final_step" else {},
+                    },
+                ],
+            },
+            request_for_trace(),
+        )
+    root, _, llm, tool = spans
+    assert root.cold_payload["metadata"]["finish_reason"] == "max_iterations"
+    for key, value in signals.items():
+        assert tool.cold_payload[key] == value == tool.attributes[f"prismeval.{key}"]
+    for span in (root, llm):
+        assert span.attributes["prismeval.cost_source"] == "estimated"
+        assert span.cost_usd == Decimal("0.004650")
+
+
+@pytest.mark.parametrize("reported", [0, 0.02])
+def test_reported_cost_and_mixed_root(reported: float) -> None:
+    from prismeval.tracer.event_adapter import parse_events_to_spans
+
+    event = {
+        "type": "llm_response",
+        "model": "gpt-4o",
+        "usage": {"cost_usd": reported, "input_tokens": 1000},
+    }
+    root, _, llm = parse_events_to_spans([event], request_for_trace())
+    for span in (root, llm):
+        assert span.cost_usd == Decimal(str(reported))
+        assert span.attributes["prismeval.cost_source"] == "reported"
+    unknown = {"type": "llm_response", "model": "unpriced", "usage": {"input_tokens": 10}}
+    spans = parse_events_to_spans([event, unknown], request_for_trace())
+    assert spans[0].attributes["prismeval.cost_source"] == "unknown"
+    assert spans[-1].attributes["prismeval.cost_source"] == "unknown"
+    estimate = {**event, "usage": {"input_tokens": 1000, "cost_usd": None}}
+    spans = parse_events_to_spans([event, unknown, estimate], request_for_trace())
+    assert spans[0].attributes["prismeval.cost_source"] == "estimated"
+    assert spans[0].cost_usd == Decimal(str(reported)) + Decimal("0.0025")

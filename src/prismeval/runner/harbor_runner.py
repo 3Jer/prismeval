@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -64,6 +65,21 @@ _DOCKER_PROJECT_LABEL = "com.docker.compose.project"
 _DOCKER_PROJECT_FORMAT = '{{.ID}}\t{{.Label "com.docker.compose.project"}}'
 
 
+# Use Bash for NUL-delimited filenames even when the environment defaults to sh.
+_CAPTURE_PATCH = "bash -c " + shlex.quote(
+    r"""
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 1
+git diff HEAD --no-ext-diff --no-textconv
+git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
+    [[ -f "$f" && ! -L "$f" && "/$f" != */.treejcode/* ]] || continue
+    if [[ ! -s "$f" ]] || LC_ALL=C grep -Iq '' -- "$f"; then
+        git diff --no-index --no-ext-diff --no-textconv -- /dev/null "$f" || true
+    fi
+done
+"""
+)
+
+
 class HarborTaskSpec(BaseModel):
     task_path: str | None = None
     task_name: str | None = None
@@ -79,6 +95,7 @@ class HarborAgentSpec(BaseModel):
     base_url: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     env_from_host: list[str] = Field(default_factory=list)
+    optional_env_from_host: list[str] = Field(default_factory=list)
     kwargs: dict[str, Any] = Field(default_factory=dict)
     override_timeout_sec: float | None = Field(default=None, gt=0)
     override_setup_timeout_sec: float | None = Field(default=None, gt=0)
@@ -90,6 +107,11 @@ class HarborAgentSpec(BaseModel):
                 raise FatalExecutionError("Invalid env_from_host variable name")
             if name in self.env:
                 raise FatalExecutionError("Duplicate variable in env and env_from_host")
+        for name in self.optional_env_from_host:
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name):
+                raise FatalExecutionError("Invalid optional_env_from_host variable name")
+            if name in self.env or name in self.env_from_host:
+                raise FatalExecutionError("Duplicate variable in optional_env_from_host")
         return self
 
 
@@ -186,6 +208,10 @@ def _build_agent_config(spec: HarborAgentSpec, request: TrialExecutionRequest) -
                 f"Missing required host environment variable: {name_from_host}"
             )
         env[name_from_host] = value
+
+    for name_from_host in spec.optional_env_from_host:
+        if value := os.environ.get(name_from_host):
+            env[name_from_host] = value
 
     return TrialAgentConfig(
         name=None if import_path else name,
@@ -418,27 +444,39 @@ class _HostRedactor:
         return b"\n".join(output) + b"\n"
 
 
+def _finish_metadata(source: Any) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    if isinstance(source, dict):
+        reason = source.get("finish_reason")
+        if isinstance(reason, str) and reason:
+            metadata["finish_reason"] = reason
+        if isinstance(source.get("max_turns_exceeded"), bool):
+            metadata["max_turns_exceeded"] = source["max_turns_exceeded"]
+    return metadata
+
+
 async def _archive_trajectory(
     trial_dir: Path,
     artifact_store: ArtifactStore,
     key: str,
     refs: dict[str, str],
     redact: _HostRedactor,
-) -> tuple[int, str | None]:
+) -> tuple[int, str | None, dict[str, Any]]:
     data = await _read_result_file(trial_dir, "agent", "trajectory.json")
     if data is None:
-        return 0, None
+        return 0, None, {}
 
     try:
         trajectory = await asyncio.to_thread(json.loads, data)
     except ValueError:
         logger.debug("Invalid Harbor trajectory JSON in %s", trial_dir, exc_info=True)
-        return 0, None
+        return 0, None, {}
 
     trajectory = await asyncio.to_thread(redact.data, trajectory)
     refs["atif"] = await artifact_store.put_json(key, trajectory)
     if not isinstance(trajectory, dict):
-        return 1, None
+        return 1, None, {}
+    metadata = _finish_metadata(trajectory.get("extra"))
     steps = trajectory.get("steps")
     agent_steps = (
         [step for step in steps if isinstance(step, dict) and step.get("source") == "agent"]
@@ -447,11 +485,11 @@ async def _archive_trajectory(
     )
     if agent_steps:
         message = agent_steps[-1].get("message")
-        return len(agent_steps), message[:500] if isinstance(message, str) else None
+        return len(agent_steps), message[:500] if isinstance(message, str) else None, metadata
 
     metrics = trajectory.get("final_metrics")
     total_steps = metrics.get("total_steps") if isinstance(metrics, dict) else None
-    return max(1, total_steps) if isinstance(total_steps, int) else 1, None
+    return max(1, total_steps) if isinstance(total_steps, int) else 1, None, metadata
 
 
 async def _archive_verifier(
@@ -497,9 +535,13 @@ async def _archive_execution(
     cancelled: bool = False,
 ) -> RunnerResult:
     refs: dict[str, str] = {}
-    turn_count, summary = await _archive_trajectory(
+    turn_count, summary, metadata = await _archive_trajectory(
         trial_dir, artifact_store, keys.atif_json, refs, redact
     )
+    agent_result = getattr(result, "agent_result", None)
+    metadata.update(redact.data(_finish_metadata(getattr(agent_result, "metadata", None))))
+    if metadata.get("finish_reason") == "max_iterations":
+        metadata["max_turns_exceeded"] = True
     events = await _read_result_file(trial_dir, "agent", "events.jsonl")
     if events is not None:
         refs["events"] = await artifact_store.put_bytes(
@@ -534,6 +576,7 @@ async def _archive_execution(
         turn_count=turn_count,
         output_summary=summary,
         metadata={
+            **metadata,
             "primary_reward": verifier.primary_reward if verifier else None,
             "reward_valid": result.reward_valid,
             "artifact_refs": refs,
@@ -649,7 +692,13 @@ class HarborRunner:
         trial_dir = work_root / trial_name
         keys = AttemptArtifactKeys.for_attempt(request.artifact_prefix, request.attempt)
         config = await _build_trial_config(request, trial_name, work_root)
-        names = _agent_options(_section(request.agent_config, "harbor")).get("env_from_host", [])
+        options = _agent_options(_section(request.agent_config, "harbor"))
+        names = [
+            name
+            for key in ("env_from_host", "optional_env_from_host")
+            for name in options.get(key, [])
+            if name in config.agent.env
+        ]
         redact = _HostRedactor([config.agent.env[name] for name in names])
         patch: str | None = None
         log_context = {
@@ -701,8 +750,7 @@ class HarborRunner:
                 nonlocal patch
                 try:
                     result = await trial.agent_environment.exec(
-                        "git rev-parse --is-inside-work-tree >/dev/null 2>&1"
-                        " && git diff HEAD --no-ext-diff --no-textconv",
+                        _CAPTURE_PATCH,
                         timeout_sec=15,
                     )
                     if result.return_code == 0 and result.stdout:

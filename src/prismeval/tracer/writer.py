@@ -4,13 +4,14 @@ import asyncio
 import json
 from collections.abc import Sequence
 from contextlib import suppress
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from prismeval.db.enums import TrialStatus
+from prismeval.db.enums import SpanType, TrialStatus
 from prismeval.db.models import TraceSpan, Trial
 from prismeval.db.types import db_clock_now, db_now
 from prismeval.errors import ArtifactNotFoundError, LeaseLostError, NotFoundError
@@ -88,7 +89,9 @@ class TraceWriter:
         key = f"{attempt_prefix(artifact_prefix, attempt)}/trace_payloads.jsonl"
         rows, payloads = await asyncio.to_thread(_prepare_rows, spans, trial_id)
         async with self._session_factory() as session, session.begin():
-            await self._lock_trial(session, trial_id, attempt, lease_owner, expected_status)
+            current_cost = await self._lock_trial(
+                session, trial_id, attempt, lease_owner, expected_status
+            )
             data = None
             if payloads:
                 existing = await self._read_payload(key)
@@ -112,7 +115,14 @@ class TraceWriter:
                 if cancellation is not None:
                     raise cancellation
             if lease_owner is not None or expected_status is not None:
-                await self._validate_lease(session, trial_id, attempt, lease_owner, expected_status)
+                estimate = None
+                if current_cost == 0 and expected_status == TrialStatus.GRADING:
+                    root = next((s for s in spans if s.span_type == SpanType.TRIAL), None)
+                    if root and root.attributes.get("prismeval.cost_source") == "estimated":
+                        estimate = root.cost_usd
+                await self._check_lease_and_apply_estimate(
+                    session, trial_id, attempt, lease_owner, expected_status, estimate
+                )
             await session.commit()
         return len(payloads), key if payloads else None
 
@@ -123,37 +133,45 @@ class TraceWriter:
         attempt: int,
         lease_owner: str | None,
         expected_status: TrialStatus | None,
-    ) -> None:
+    ) -> Decimal:
         locked = await session.scalar(
-            select(Trial.id).where(Trial.id == trial_id).with_for_update()
+            select(Trial.cost_usd).where(Trial.id == trial_id).with_for_update()
         )
         if lease_owner is None and expected_status is None:
             if locked is None:
                 raise NotFoundError(f"Trial {trial_id} not found")
-            return
-        await TraceWriter._validate_lease(session, trial_id, attempt, lease_owner, expected_status)
+        else:
+            await TraceWriter._check_lease_and_apply_estimate(
+                session, trial_id, attempt, lease_owner, expected_status
+            )
+        return locked
 
     @staticmethod
-    async def _validate_lease(
+    async def _check_lease_and_apply_estimate(
         session: AsyncSession,
         trial_id: UUID,
         attempt: int,
         lease_owner: str | None,
         expected_status: TrialStatus | None,
+        estimate: Decimal | None = None,
     ) -> None:
         if lease_owner is not None and expected_status is not None:
             # The row lock may have blocked, and publishing cold data takes time.
-            valid = await session.scalar(
-                select(Trial.id).where(
-                    Trial.id == trial_id,
-                    Trial.lease_owner == lease_owner,
-                    Trial.attempt == attempt,
-                    Trial.status == expected_status,
-                    Trial.lease_expires_at > db_now(),
-                    Trial.lease_expires_at > db_clock_now(),
-                )
+            fence = (
+                Trial.id == trial_id,
+                Trial.lease_owner == lease_owner,
+                Trial.attempt == attempt,
+                Trial.status == expected_status,
+                Trial.lease_expires_at > db_now(),
+                Trial.lease_expires_at > db_clock_now(),
             )
-            if valid is not None:
+            if estimate is not None and estimate > 0:
+                result = await session.execute(
+                    update(Trial).where(*fence, Trial.cost_usd == 0).values(cost_usd=estimate)
+                )
+                if result.rowcount == 1:
+                    return
+            elif await session.scalar(select(Trial.id).where(*fence)) is not None:
                 return
         raise LeaseLostError(f"Trace write rejected by lease fencing for Trial {trial_id}")
 

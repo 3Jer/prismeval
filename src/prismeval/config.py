@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     redis_key_prefix: str = "prismeval"
     llm_rpm_limit: int = 60
     llm_tpm_limit: int = 120000
+    model_pricing_json: str | None = Field(default=None, exclude_if=lambda value: value is None)
     judge_model: str = "gpt-4o-mini"
     judge_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     judge_max_retries: int = Field(default=2, ge=0)

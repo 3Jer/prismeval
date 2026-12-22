@@ -375,3 +375,44 @@ async def test_skip_probes(tmp_path: Path, directory: str | None, extra: dict[st
     await agent.run("prompt", env, treejcode_agent.AgentContext())
     assert [args[0] for args, _ in env.commands] == ["mkdir", "treejcode"]
     assert env.commands[-1][1]["env"] == extra
+
+
+async def test_atif_security_and_finish_metadata(tmp_path: Path) -> None:
+    signals = {
+        "blocked_by_security": True,
+        "security_layer": "blacklist",
+        "error_kind": "tool_arg_error",
+    }
+    events = [
+        {
+            "type": "llm_response",
+            "tool_calls": [
+                {"id": "x", "name": "Bash", "arguments": {}},
+                {"id": "y", "name": "ReadFile", "arguments": {}},
+            ],
+        },
+        {"type": "tool_result", "tool_call_id": "x", "is_error": True, **signals},
+        {
+            "type": "tool_result",
+            "tool_call_id": "y",
+            "blocked_by_security": False,
+            "security_layer": "",
+            "error_kind": None,
+        },
+        {"type": "final", "finish_reason": "max_iterations"},
+    ]
+    agent = treejcode_agent.TreeJCodeHarborAgent(tmp_path)
+    context = treejcode_agent.AgentContext()
+    await agent.run("fix", FakeEnvironment(events=events), context)
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    first, second = trajectory["steps"][1]["observation"]["results"]
+    assert first["extra"] == {"is_error": True, **signals}
+    assert second["extra"] == {"is_error": False}
+    assert (
+        trajectory["steps"][-1]["extra"]
+        == trajectory["extra"]
+        == {"finish_reason": "max_iterations"}
+    )
+    assert context.metadata["finish_reason"] == "max_iterations"
+    assert context.metadata["max_turns_exceeded"] is True
+    assert treejcode_agent.build_atif_trajectory("fix", [{"type": "final"}]).steps[-1].extra is None

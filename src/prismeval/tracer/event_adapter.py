@@ -123,6 +123,9 @@ def parse_events_to_spans(
                 arguments=call.get("arguments", payload.get("arguments")),
                 output=payload.get("output", payload.get("content")),
                 is_error=payload.get("is_error") is True,
+                blocked_by_security=payload.get("blocked_by_security") is True,
+                security_layer=payload.get("security_layer"),
+                error_kind=payload.get("error_kind"),
                 at=at,
                 latency=payload.get("latency_ms"),
                 finishes_at_timestamp=True,
@@ -139,6 +142,9 @@ def parse_events_to_spans(
                     for key, value in payload.items()
                     if key not in {"output_summary", "message", "usage"}
                 }
+            reason = payload.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                metadata = {**metadata, "finish_reason": reason}
             if metadata:
                 builder.root_payload["metadata"] = metadata
             builder.record_final_time(at)

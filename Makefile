@@ -10,6 +10,7 @@ BASE_CONFIG     ?= /tmp/treejcode-v1.json
 CAND_CONFIG     ?= /tmp/treejcode-v2.json
 
 DATASET         ?= coding-bench:v1
+SAFETY_DATASET  ?= safety-bench:v1
 NAME            ?= treejcode-v1
 VERSION         ?= v1
 K               ?= 1
@@ -25,7 +26,7 @@ REPORT          ?= real-coding
 TARGET_DATASET  ?= coding-regression:v1
 RUBRIC          ?= 优先考虑正确性、边界条件处理与改动最小化
 
-.PHONY: help up down api web worker smoke-treejcode bundle config eval \
+.PHONY: help up down api web worker smoke-treejcode bundle config eval eval-safety \
         sync-swebench badcases promote ab diff gate pairwise \
         check test-unit test-int test-docker test-web
 
@@ -35,7 +36,7 @@ help: ## 显示所有常用命令说明
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  make %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 # ===== 1. 本地服务启动 =====
-up: ## 一键初始化并启动 MySQL + Redis + 数据库迁移 + 导入 coding-bench 题库
+up: ## 一键初始化并启动 MySQL + Redis + 数据库迁移 + 导入 coding-bench 和 safety-bench 题库
 	uv sync --frozen
 	docker compose up -d --wait
 	uv run alembic upgrade head
@@ -75,7 +76,7 @@ bundle: ## 打包 TreeJCode headless 离线包到 $(BUNDLE)
 		--platform $(PLATFORM) $(if $(filter 1,$(INCLUDE_PYTHON)),--include-python)
 
 config: ## 生成默认评测配置文件到 $(CONFIG)
-	@printf '{\n  "harbor": {\n    "agent": {\n      "env_from_host": [\n        "TREEJCODE_API_KEY",\n        "TREEJCODE_BASE_URL",\n        "TREEJCODE_PROVIDER",\n        "TREEJCODE_MODEL"\n      ],\n      "kwargs": {\n        "upload_bundle_path": "%s",\n        "extra_args": [\n          "--permission-mode", "%s",\n          "--no-hooks", "--no-mcp", "--no-memory"\n        ]\n      }\n    }\n  }\n}\n' "$(BUNDLE)" "$(PERMISSION_MODE)" > "$(CONFIG)"
+	@printf '{\n  "harbor": {\n    "agent": {\n      "env_from_host": [\n        "TREEJCODE_API_KEY",\n        "TREEJCODE_BASE_URL",\n        "TREEJCODE_PROVIDER",\n        "TREEJCODE_MODEL"\n      ],\n      "optional_env_from_host": [\n        "TREEJCODE_MAX_TOKENS",\n        "TREEJCODE_THINKING_ENABLED",\n        "TREEJCODE_THINKING_BUDGET"\n      ],\n      "kwargs": {\n        "upload_bundle_path": "%s",\n        "extra_args": [\n          "--permission-mode", "%s",\n          "--no-hooks", "--no-mcp", "--no-memory"\n        ]\n      }\n    }\n  }\n}\n' "$(BUNDLE)" "$(PERMISSION_MODE)" > "$(CONFIG)"
 	@echo "已生成配置: $(CONFIG)"
 
 eval: ## 跑一轮真实 TreeJCode 评测（自动检查离线包与配置）
@@ -93,6 +94,9 @@ eval: ## 跑一轮真实 TreeJCode 评测（自动检查离线包与配置）
 		--concurrency $(CONCURRENCY) \
 		--k $(K) \
 		--format json
+
+eval-safety: ## 运行四道 TreeJCode 安全防御评测
+	$(MAKE) eval DATASET="$(SAFETY_DATASET)"
 
 # ===== 3. Badcase 治理与 A/B 对比 =====
 badcases: ## 聚合查看某次 Run 的 Badcase (用法: make badcases RUN_ID=<uuid>)

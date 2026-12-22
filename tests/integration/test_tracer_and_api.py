@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -26,7 +27,7 @@ from prismeval.runner.base import RunnerResult, TrialExecutionRequest
 from prismeval.runner.mock_runner import MockRunner
 from prismeval.runner.registry import RunnerRegistry
 from prismeval.scheduler.events import RunEventBus
-from prismeval.scheduler.store import SchedulerStore
+from prismeval.scheduler.store import SchedulerStore, TrialMetrics
 from prismeval.scheduler.worker import WorkerPool
 from prismeval.storage.base import ArtifactStore
 from prismeval.storage.local import LocalArtifactStore
@@ -441,3 +442,48 @@ async def test_worker_traces(
             if span["span_type"] in {"llm_call", "tool_call"}:
                 result = await client.get(f"{url}/spans/{span['span_id']}/payload")
                 assert result.status_code == 200 and result.json()["payload"]
+
+
+@pytest.mark.parametrize("reported", ["0", "0.02"])
+async def test_estimated_cost_fenced_backfill(
+    client: AsyncClient, engine: AsyncEngine, integration_settings: Settings, reported: str
+) -> None:
+    from prismeval.tracer import DefaultTraceIngestor, TraceIngestRequest
+
+    await create_trial(client, "harbor")
+    factory = create_session_factory(engine)
+    scheduler = SchedulerStore(factory)
+    claim = await scheduler.claim_next_trial("worker", 60)
+    assert claim is not None
+    await scheduler.transition_trial(
+        claim.trial_id,
+        worker_id="worker",
+        attempt=claim.attempt,
+        from_status=TrialStatus.RUNNING,
+        to_status=TrialStatus.GRADING,
+        metrics=TrialMetrics(cost_usd=Decimal(reported)),
+    )
+    store = LocalArtifactStore(integration_settings.artifact_dir)
+    await store.append_jsonl(
+        f"{claim.artifact_prefix}/attempt_{claim.attempt}/events.jsonl",
+        {"type": "llm_response", "model": "gpt-4o", "usage": {"input_tokens": 1000}},
+    )
+    request = TraceIngestRequest(
+        trial_id=claim.trial_id,
+        run_id=claim.run_id,
+        attempt=claim.attempt,
+        artifact_prefix=claim.artifact_prefix,
+        runner_type=RunnerType.HARBOR,
+        lease_owner="worker",
+        expected_status=TrialStatus.GRADING,
+    )
+    ingestor = DefaultTraceIngestor(factory, store)
+    with pytest.raises(LeaseLostError):
+        await ingestor.ingest(request.model_copy(update={"lease_owner": "stale"}))
+    async with factory() as session:
+        assert (await session.get(Trial, claim.trial_id)).cost_usd == Decimal(reported)
+    await ingestor.ingest(request)
+    async with factory() as session:
+        trial = await session.get(Trial, claim.trial_id)
+        assert trial.cost_usd == (Decimal(reported) or Decimal("0.0025"))
+        assert trial.status == TrialStatus.GRADING

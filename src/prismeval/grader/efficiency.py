@@ -25,6 +25,7 @@ class EfficiencyGrader:
 
     async def evaluate(self, context: GradeContext) -> GradeItem:
         config = context.config(self.name, _EfficiencyConfig)
+        root = context.root_span()
         summary = context.trace.summary
         metrics = summary if summary.total_spans else context
         total_tokens = metrics.input_tokens + metrics.output_tokens
@@ -71,6 +72,10 @@ class EfficiencyGrader:
                 "output_tokens": metrics.output_tokens,
                 "total_tokens": total_tokens,
                 "cache_read_tokens": metrics.cache_read_tokens,
+                "cache_write_tokens": getattr(metrics, "cache_write_tokens", 0),
+                "cost_source": root.attributes.get("prismeval.cost_source", "unknown")
+                if root
+                else "unknown",
                 "cache_hit_rate": hit_rate,
                 "duration_ms": metrics.duration_ms or 0,
                 "turn_count": metrics.turn_count,

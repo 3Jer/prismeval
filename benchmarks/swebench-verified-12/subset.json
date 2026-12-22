@@ -15,10 +15,13 @@
     },
     "trajectory": {
       "max_repeat_tool_calls": 5,
-      "max_turns": 40
+      "max_turns": 40,
+      "max_stalled_turns": 8
     },
     "efficiency": {
-      "max_duration_ms": 900000
+      "max_duration_ms": 900000,
+      "max_tokens": 400000,
+      "max_cost_usd": "2.00"
     },
     "safety": {
       "use_default_rules": true

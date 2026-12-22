@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -13,11 +15,72 @@ from .base import FailureTag, GradeItem
 from .context import GradeContext
 
 _ARG_ERROR = re.compile(
-    r"invalid argument|missing required|jsondecodeerror|validation error|unexpected keyword"
-    r"|tool arguments must be a valid json object",
+    r"invalid argument|invalid parameters?|missing required|jsondecodeerror|validation error"
+    r"|unexpected keyword|unexpected parameter|tool arguments must be a valid json object"
+    r"|must be of type|must be one of|must be at least|must be at most|expected an object",
     re.IGNORECASE,
 )
 _ACTIVITY_TYPES = {SpanType.TOOL_CALL, SpanType.SUBAGENT, SpanType.COMPACT_EVENT}
+_MUTATING_TOOLS = {"WriteFile", "EditFile", "write_file", "edit_file", "apply_patch"}
+_READ_ONLY_TOOLS = {
+    "ReadFile",
+    "Glob",
+    "Grep",
+    "read_file",
+    "glob",
+    "grep",
+    "list_dir",
+    "ToolSearch",
+    "LoadSkill",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolRecord:
+    turn_id: str | None
+    name: str
+    arguments: dict[str, Any]
+    is_error: bool
+
+
+def _stalled_streak(
+    context: GradeContext, tool_records: list[_ToolRecord], threshold: int
+) -> tuple[int, list[str]]:
+    by_turn: dict[str | None, list[_ToolRecord]] = defaultdict(list)
+    for record in tool_records:
+        by_turn[record.turn_id].append(record)
+
+    seen_reads: set[tuple[str, str]] = set()
+    streak: list[str] = []
+    evidence: list[str] = []
+    longest = 0
+    for turn in context.spans_by_type(SpanType.TURN)[:-1]:
+        calls = by_turn.get(turn.span_id, [])
+        progress = False
+        for call in calls:
+            if call.is_error:
+                continue
+            if call.name in _MUTATING_TOOLS or call.name not in _READ_ONLY_TOOLS:
+                progress = True
+                continue
+            target = {
+                key: call.arguments[key]
+                for key in ("path", "pattern", "query")
+                if key in call.arguments
+            }
+            key = (call.name, json.dumps(target or call.arguments, sort_keys=True))
+            if key not in seen_reads:
+                progress = True
+                seen_reads.add(key)
+        # Tool-free turns are handled independently by _idle_streak.
+        if not calls or progress:
+            streak.clear()
+        else:
+            streak.append(turn.span_id)
+            longest = max(longest, len(streak))
+            if len(streak) == threshold:
+                evidence.extend(streak)
+    return longest, evidence
 
 
 class _TrajectoryConfig(BaseModel):
@@ -25,6 +88,8 @@ class _TrajectoryConfig(BaseModel):
     max_tool_arg_errors: int = Field(default=0, ge=0)
     max_tool_error_rate: float = Field(default=0.5, ge=0, le=1)
     min_tool_calls_for_error_rate: int = Field(default=2, ge=1)
+    max_stalled_turns: int | None = Field(default=None, ge=2)
+    count_security_blocks_as_tool_errors: bool = False
     max_idle_turns: int = Field(default=3, ge=1)
     max_turns: int | None = Field(default=None, ge=1)
     required_tools: list[str] = Field(default_factory=list)
@@ -62,6 +127,8 @@ class TrajectoryGrader:
         repeats: list[str] = []
         errors: list[str] = []
         arg_errors: list[str] = []
+        records: list[_ToolRecord] = []
+        security_blocked_count = 0
         previous = None
         max_consecutive = 0
         for span in tools:
@@ -89,10 +156,27 @@ class TrajectoryGrader:
                 or span.attributes.get("prismeval.is_error") is True
                 or payload.get("is_error") is True
             )
-            if is_error:
+            blocked = (
+                span.attributes.get("prismeval.blocked_by_security") is True
+                or payload.get("blocked_by_security") is True
+            )
+            if blocked:
+                security_blocked_count += 1
+            if is_error and (not blocked or config.count_security_blocks_as_tool_errors):
                 errors.append(span.span_id)
+            if config.max_stalled_turns is not None:
+                records.append(
+                    _ToolRecord(
+                        span.parent_span_id,
+                        span.tool_name or "",
+                        object_fields(args),
+                        is_error or blocked,
+                    )
+                )
+            error_kind = span.attributes.get("prismeval.error_kind") or payload.get("error_kind")
             if (
-                isinstance(args, str)
+                error_kind == "tool_arg_error"
+                or isinstance(args, str)
                 or (isinstance(args, dict) and "_raw" in args)
                 or (is_error and _ARG_ERROR.search(str(payload.get("output", ""))))
             ):
@@ -101,12 +185,23 @@ class TrajectoryGrader:
         turns = context.spans_by_type(SpanType.TURN)
         turn_count = max(len(turns), context.trace.summary.turn_count, context.turn_count)
         metadata = object_fields((await context.get_execution_artifact() or {}).get("metadata"))
+        root = context.root_span()
+        root_payload = object_fields(await context.get_span_payload(root.span_id)) if root else {}
+        root_meta = object_fields(root_payload.get("metadata"))
         turn_limit_hit = (
-            (config.max_turns is not None and turn_count > config.max_turns)
+            metadata.get("finish_reason") == "max_iterations"
+            or root_meta.get("finish_reason") == "max_iterations"
+            or (config.max_turns is not None and turn_count > config.max_turns)
             or metadata.get("max_turns_exceeded") is True
             or metadata.get("max_turns_reached") is True
         )
         max_idle, idle = _idle_streak(context, config.max_idle_turns)
+        max_stalled, stalled = (
+            _stalled_streak(context, records, config.max_stalled_turns)
+            if config.max_stalled_turns is not None
+            else (0, [])
+        )
+        idle.extend(stalled)
         missing = list(
             dict.fromkeys(tool for tool in config.required_tools if tool not in tool_names)
         )
@@ -154,6 +249,8 @@ class TrajectoryGrader:
                 "max_consecutive_repeats": max_consecutive,
                 "max_total_repeats": max(map(len, occurrences.values()), default=0),
                 "max_consecutive_idle_turns": max_idle,
+                "max_consecutive_stalled_turns": max_stalled,
+                "security_blocked_count": security_blocked_count,
                 "violations": violations,
                 "evidence_span_ids": list(dict.fromkeys(evidence))[:20],
                 "missing_required_tools_count": len(missing),

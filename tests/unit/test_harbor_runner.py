@@ -72,6 +72,7 @@ class FakeTrial:
 
     async def exec(self, command: str, *, timeout_sec: int) -> SimpleNamespace:
         assert "git diff HEAD" in command
+        assert "git ls-files --others --exclude-standard -z" in command
         assert timeout_sec == 15
         return SimpleNamespace(return_code=0, stdout="diff --git a/answer b/answer\n")
 
@@ -656,3 +657,91 @@ async def test_secret_redacted_in_partial_outputs_and_debug_logs(
     assert secret not in result.model_dump_json()
     for key in result.metadata["artifact_refs"].values():
         assert secret.encode() not in await store.get_bytes(key)
+
+
+@pytest.mark.parametrize("from_agent", [True, False])
+async def test_optional_host_env_and_finish_metadata(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    from_agent: bool,
+) -> None:
+    secret = "host-only-value"
+    monkeypatch.setenv("OPTIONAL", secret)
+    monkeypatch.setenv("EMPTY", "")
+    monkeypatch.delenv("UNSET", raising=False)
+    execution_request.agent_config = {
+        "harbor": {"agent": {"optional_env_from_host": ["OPTIONAL", "EMPTY", "UNSET"]}}
+    }
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    metadata = {"finish_reason": "max_iterations"}
+
+    class EchoTrial(FakeTrial):
+        async def run(self) -> FakeResult:
+            result = await super().run()
+            if from_agent:
+                result.agent_result = SimpleNamespace(metadata=metadata)
+            data = {
+                "extra": {} if from_agent else metadata,
+                "steps": [{"source": "agent", "message": secret}],
+            }
+            (self.path / "agent/trajectory.json").write_text(json.dumps(data))
+            return result
+
+    class EchoResult(FakeResult):
+        def model_dump(self, *, mode: str) -> dict[str, Any]:
+            return {"message": secret}
+
+    created = []
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        assert config.agent.env == {"OPTIONAL": secret}
+        created.append(config)
+        return EchoTrial(config, result=EchoResult())
+
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    result = await runner.run(execution_request, store)
+    assert created[0].agent.env == {}
+    execution = await store.get_json("trial/attempt_1/execution.json")
+    assert result.metadata == execution["metadata"]
+    assert result.metadata["finish_reason"] == "max_iterations"
+    assert result.metadata["max_turns_exceeded"] is True
+    assert secret not in result.model_dump_json()
+    for key in ("atif", "execution", "harbor_result"):
+        assert secret not in json.dumps(await store.get_json(f"trial/attempt_1/{key}.json"))
+
+
+@pytest.mark.parametrize("name", ["bad-name", "1VAR", "STATIC", "REQUIRED"])
+def test_optional_host_env_validation(name: str) -> None:
+    with pytest.raises(FatalExecutionError, match="optional_env_from_host"):
+        harbor_runner.HarborAgentSpec(
+            env={"STATIC": "x"}, env_from_host=["REQUIRED"], optional_env_from_host=[name]
+        )
+
+
+def test_capture_patch_includes_only_untracked_text_and_preserves_index(tmp_path: Path) -> None:
+    import subprocess
+
+    def run(*args: str) -> bytes:
+        return subprocess.check_output(args, cwd=tmp_path, timeout=15)
+
+    run("git", "init", "-q")
+    tracked = tmp_path / "tracked"
+    tracked.write_text("before\n")
+    run("git", "add", "tracked")
+    run(
+        "git", "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "init"
+    )
+    tracked.write_text("after\n")
+    (tmp_path / ".gitignore").write_text("ignore-me\n")
+    (tmp_path / "ignore-me").write_text("hidden\n")
+    (tmp_path / "white space\nfile").write_text("new content\n")
+    (tmp_path / "link").symlink_to(tracked)
+    (tmp_path / "binary").write_bytes(b"\0test")
+    (tmp_path / ".treejcode").mkdir()
+    (tmp_path / ".treejcode/private").write_text("hidden\n")
+    index = (tmp_path / ".git/index").read_bytes()
+    patch = run("sh", "-c", harbor_runner._CAPTURE_PATCH)
+    assert b"+after" in patch and b"+new content" in patch
+    assert all(item not in patch for item in (b"hidden", b"binary", b"link", b".treejcode"))
+    assert (tmp_path / ".git/index").read_bytes() == index

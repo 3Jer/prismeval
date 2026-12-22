@@ -54,6 +54,12 @@ def parse_atif_to_spans(
     if first_user is not None:
         builder.root_payload["instruction"] = first_user
 
+    reason = object_fields(atif.get("extra")).get("finish_reason") or object_fields(
+        steps[-1].get("extra")
+    ).get("finish_reason")
+    if isinstance(reason, str) and reason:
+        builder.root_payload["metadata"] = {"finish_reason": reason}
+
     turn = 0
     for step in steps:
         if step["source"] != "agent":
@@ -97,6 +103,9 @@ def parse_atif_to_spans(
                 arguments=call.get("arguments"),
                 output=result.get("content"),
                 is_error=extra.get("is_error") is True,
+                blocked_by_security=extra.get("blocked_by_security") is True,
+                security_layer=extra.get("security_layer"),
+                error_kind=extra.get("error_kind"),
                 latency=extra.get("latency_ms"),
             )
         for result in results:

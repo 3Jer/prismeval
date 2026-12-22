@@ -63,6 +63,7 @@ def build_atif_trajectory(
     """Convert TreeJCode events in order, associating results by turn and call ID."""
     steps: list[dict[str, Any]] = [{"step_id": 1, "source": "user", "message": instruction}]
     calls: dict[tuple[int, str], dict[str, Any]] = {}
+    trajectory_extra: dict[str, Any] = {}
     extension_events = []
     usage_by_step: list[Metrics] = []
     final_usage = Metrics()
@@ -84,6 +85,11 @@ def build_atif_trajectory(
             extra = {"is_error": event.get("is_error", False)}
             if event.get("latency_ms") is not None:
                 extra["latency_ms"] = event["latency_ms"]
+            if event.get("blocked_by_security") is True:
+                extra["blocked_by_security"] = True
+            for key in ("security_layer", "error_kind"):
+                if isinstance(event.get(key), str) and event[key]:
+                    extra[key] = event[key]
             observation["results"].append(
                 {
                     "source_call_id": event["tool_call_id"],
@@ -105,6 +111,10 @@ def build_atif_trajectory(
         usage = _metrics(event.get("usage") or {})
         if event_type == "final":
             # The optional final usage object describes totals for the session.
+            reason = event.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                trajectory_extra["finish_reason"] = reason
+                step["extra"] = {"finish_reason": reason}
             final_usage = usage
             step["llm_call_count"] = 0
         else:
@@ -150,6 +160,8 @@ def build_atif_trajectory(
         totals["total_cached_tokens"] = sum(usage.cached_tokens or 0 for usage in usage_by_step)
     if totals["total_cost_usd"] is None:
         totals["total_cost_usd"] = fsum(usage.cost_usd or 0.0 for usage in usage_by_step)
+    if extension_events:
+        trajectory_extra["events"] = extension_events
     return Trajectory.model_validate(
         {
             "schema_version": "ATIF-v1.8",
@@ -157,7 +169,7 @@ def build_atif_trajectory(
             "agent": {"name": "treejcode", "version": agent_version, "model_name": model_name},
             "steps": steps,
             "final_metrics": totals,
-            "extra": {"events": extension_events} if extension_events else None,
+            "extra": trajectory_extra or None,
         }
     )
 
@@ -442,3 +454,7 @@ class TreeJCodeHarborAgent(BaseAgent):
             "event_count": len(events),
             "exit_code": exit_code,
         }
+        if reason := (trajectory.extra or {}).get("finish_reason"):
+            context.metadata["finish_reason"] = reason
+            if reason == "max_iterations":
+                context.metadata["max_turns_exceeded"] = True
