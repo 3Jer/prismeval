@@ -195,6 +195,7 @@ async def test_harbor_smoke_trials(
         harbor={"agent": {"kwargs": {"upload_cli_path": str(stub)}}},
     )
     keys = await _assert_reward(harbor_worker, treejcode, 1.0)
+    assert treejcode.turn_count == 2
     atif = await harbor_worker.get_json(keys.atif_json)
     assert atif["schema_version"] == "ATIF-v1.8"
     assert atif["steps"][1]["observation"]["results"][0]["source_call_id"] == "edit-1"

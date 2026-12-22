@@ -12,10 +12,10 @@ from sqlalchemy.orm import load_only
 
 from prismeval.db.engine import commit_on_success, mysql_error_code
 from prismeval.db.enums import TrialStatus
-from prismeval.db.models import Case, Dataset, EvalRun, GradeResult, Trial
+from prismeval.db.models import Case, Dataset, EvalRun, Trial
 from prismeval.errors import ConflictError, NotFoundError
 from prismeval.grader.base import GradeRecord, TrialGradesResult
-from prismeval.grader.query import GradeQueryService, build_trial_grades
+from prismeval.grader.query import GradeQueryService, build_trial_grades, current_grades
 
 
 class BadcaseTrialItem(BaseModel):
@@ -130,18 +130,17 @@ class BadcaseService:
     ) -> RunBadcasesResponse:
         if await self.session.scalar(select(EvalRun.id).where(EvalRun.id == run_id)) is None:
             raise NotFoundError(f"Run {run_id} not found")
-        records: dict[UUID, list[GradeRecord]] = defaultdict(list)
-        rows = await self.session.scalars(
-            select(GradeResult).join(Trial).where(Trial.run_id == run_id)
-        )
+        records: dict[tuple[UUID, int], list[GradeRecord]] = defaultdict(list)
+        rows = await self.session.scalars(current_grades().where(Trial.run_id == run_id))
         for row in rows:
-            records[row.trial_id].append(GradeRecord.model_validate(row))
+            records[row.trial_id, row.attempt].append(GradeRecord.model_validate(row))
         trials = await self.session.execute(
             select(Trial, Case.external_id, Case.title)
             .join(Case)
             .options(
                 load_only(
                     Trial.id,
+                    Trial.attempt,
                     Trial.case_id,
                     Trial.sample_index,
                     Trial.status,
@@ -154,7 +153,7 @@ class BadcaseService:
         )
         items = []
         for trial, external_id, title in trials:
-            grades = build_trial_grades(trial.id, records[trial.id])
+            grades = build_trial_grades(trial.id, records[trial.id, trial.attempt])
             if is_badcase(trial, grades):
                 items.append(
                     BadcaseTrialItem(

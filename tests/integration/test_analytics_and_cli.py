@@ -80,6 +80,7 @@ async def _run(
                 session.add(
                     GradeResult(
                         trial_id=trial.id,
+                        attempt=trial.attempt,
                         grader_name=dimension.value,
                         dimension=dimension,
                         passed=passed,

@@ -8,10 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
-from prismeval.db.models import Case, Dataset, EvalRun, GradeResult, Trial
+from prismeval.db.models import Case, Dataset, EvalRun, Trial
 from prismeval.errors import NotFoundError, ValidationError
 from prismeval.grader.base import GradeRecord
 from prismeval.grader.pairwise import PairwiseDiffReport, PairwiseJudgeService, TrialPair
+from prismeval.grader.query import current_grades
 
 from .diff import compute_run_diff, match_cases, representative_trial
 from .gate import evaluate_gate
@@ -82,10 +83,7 @@ class AnalyticsService:
             .execution_options(populate_existing=True)
         )
         grades = await self._session.scalars(
-            select(GradeResult)
-            .join(Trial, GradeResult.trial_id == Trial.id)
-            .where(Trial.run_id == run_id)
-            .execution_options(populate_existing=True)
+            current_grades().where(Trial.run_id == run_id).execution_options(populate_existing=True)
         )
         grades_by_trial: dict[UUID, list[GradeRecord]] = defaultdict(list)
         for grade in grades:

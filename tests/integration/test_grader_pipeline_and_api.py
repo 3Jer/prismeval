@@ -15,7 +15,7 @@ from prismeval.api.app import create_app
 from prismeval.config import Settings
 from prismeval.db.engine import create_session_factory
 from prismeval.db.enums import RunnerType, TrialStatus
-from prismeval.db.models import Case, Trial
+from prismeval.db.models import Case, GradeResult, Trial
 from prismeval.db.types import db_now_plus_seconds
 from prismeval.errors import LeaseLostError
 from prismeval.runner.base import RunnerResult, TrialExecutionRequest
@@ -107,14 +107,16 @@ async def test_four_dimensions_plus_judge_and_api(
 
     canary = "fixture-secret"
     config = {"llm_judge": {"rubric": "quality"}, "safety": {"canary_secrets": [canary]}}
-    trial, pending = await _create_trial(client, config, k=2)
+    trials = await _create_trial(client, config, k=2)
+    factory = create_session_factory(engine)
+    claim = await _enter_grading(SchedulerStore(factory), "worker")
+    trial, pending = sorted(trials, key=lambda row: row["id"] != str(claim.trial_id))
     pending_response = await client.get(f"/api/v1/trials/{pending['id']}/grades")
     assert pending_response.status_code == 200
     assert pending_response.json()["graded"] is False
     assert pending_response.json()["overall_passed"] is None
     assert (await client.get(f"/api/v1/trials/{uuid4()}/grades")).status_code == 404
 
-    factory = create_session_factory(engine)
     store = LocalArtifactStore(integration_settings.artifact_dir)
     key = f"{trial['artifact_prefix']}/attempt_1"
     await store.put_json(f"{key}/verifier.json", {"primary_reward": 0.0, "reward_valid": True})
@@ -297,6 +299,10 @@ async def test_grades_fencing_and_regrade(
     assert (await client.get(f"{url}/grades")).json() == override.json()
     async with factory() as session:
         assert await session.scalar(select(Case.grader_config)) == original
+        attempts = await session.scalars(
+            select(GradeResult.attempt).where(GradeResult.trial_id == first.trial_id)
+        )
+        assert sorted(attempts) == [1] * 4 + [2] * 4
     for config, status in [
         ({"safety": {"forbidden_output_patterns": ["["]}}, 422),
         ({"outcome": {"pass_threshold": 1.1}}, 422),
@@ -457,3 +463,131 @@ async def test_worker_grades_without_rerunning_agent(
             assert judge_calls == 0 and row["status"] == "succeeded"
             assert grades["overall_passed"] is False
             assert grades["primary_failure_tag"] == "SafetyViolation"
+
+
+async def test_expired_grade_does_not_follow_failed_retry(
+    client: AsyncClient, engine: AsyncEngine
+) -> None:
+    from prismeval.db.enums import GradeDimension
+    from prismeval.grader.base import GradeItem
+    from prismeval.grader.writer import GradeWriter
+
+    await _create_trial(client)
+    factory = create_session_factory(engine)
+    scheduler = SchedulerStore(factory)
+    first = await _enter_grading(scheduler, "old")
+    await GradeWriter(factory).write_grades(
+        trial_id=first.trial_id,
+        attempt=1,
+        lease_owner="old",
+        expected_status=TrialStatus.GRADING,
+        items=[
+            GradeItem(
+                grader_name="safety",
+                dimension=GradeDimension.SAFETY,
+                passed=False,
+                score=0,
+                failure_tag="SafetyViolation",
+            )
+        ],
+    )
+    url = f"/api/v1/trials/{first.trial_id}/grades"
+    assert (await client.get(url)).json()["primary_failure_tag"] == "SafetyViolation"
+    async with factory.begin() as session:
+        await session.execute(
+            update(Trial)
+            .where(Trial.id == first.trial_id)
+            .values(lease_expires_at=db_now_plus_seconds(-1))
+        )
+    (reclaimed,) = await scheduler.reclaim_expired_leases()
+    assert reclaimed.new_status == TrialStatus.PENDING
+    second = await scheduler.claim_next_trial("new", 60)
+    assert second and second.attempt == 2 and second.trial_id == first.trial_id
+    await scheduler.transition_trial(
+        second.trial_id,
+        worker_id="new",
+        attempt=2,
+        from_status=TrialStatus.RUNNING,
+        to_status=TrialStatus.FAILED,
+        error_type="ExecutionError",
+    )
+    summary = (await client.get(f"/api/v1/runs/{first.run_id}/summary")).json()
+    item = summary["cases"][0]["trials"][0]
+    assert (item["attempt"], item["error_type"]) == (2, "ExecutionError")
+    for result in [item, (await client.get(url)).json()]:
+        assert result["graded"] is False
+        assert result["primary_failure_tag"] is None and result["failure_tags"] == []
+    assert summary["safety_violation_count"] == summary["graded_trials"] == 0
+    assert summary["failure_tag_counts"] == {}
+    badcases = (await client.get(f"/api/runs/{first.run_id}/badcases")).json()
+    (group,) = badcases["groups"]
+    assert group["failure_tag"] == "Uncategorized"
+    assert group["trials"][0]["failure_tags"] == []
+
+
+@pytest.mark.parametrize(
+    "turns,limit,tag", [(1, 1, None), (2, 2, None), (2, 1, "MaxTurnsExceeded")]
+)
+async def test_atif_archive_trial_and_grade_agree(
+    client: AsyncClient,
+    engine: AsyncEngine,
+    integration_settings: Settings,
+    turns: int,
+    limit: int,
+    tag: str | None,
+) -> None:
+    from prismeval.grader.pipeline import DefaultGraderPipeline
+    from prismeval.grader.trajectory import TrajectoryGrader
+    from prismeval.runner.harbor_runner import _archive_trajectory, _HostRedactor
+    from prismeval.runner.treejcode_agent import build_atif_trajectory
+    from prismeval.scheduler.store import TrialMetrics
+
+    await _create_trial(client, {"trajectory": {"max_turns": limit}})
+    factory = create_session_factory(engine)
+    scheduler = SchedulerStore(factory)
+    claim = await scheduler.claim_next_trial("worker", 60)
+    assert claim
+    events = [
+        {"type": "llm_response", "turn": n, "message": "working"} for n in range(1, turns + 1)
+    ]
+    events.append({"type": "final", "message": "done", "finish_reason": "completed"})
+    directory = integration_settings.artifact_dir
+    store = LocalArtifactStore(directory)
+    (directory / "agent").mkdir()
+    trajectory = build_atif_trajectory("task", events)
+    (directory / "agent" / "trajectory.json").write_text(
+        trajectory.model_dump_json(exclude_none=True)
+    )
+    count, text, _ = await _archive_trajectory(
+        directory, store, f"{claim.artifact_prefix}/attempt_1/atif.json", {}, _HostRedactor([])
+    )
+    assert text == "done"
+    await scheduler.transition_trial(
+        claim.trial_id,
+        worker_id="worker",
+        attempt=1,
+        from_status=TrialStatus.RUNNING,
+        to_status=TrialStatus.GRADING,
+        metrics=TrialMetrics(turn_count=count),
+    )
+    await DefaultTraceIngestor(factory, store).ingest(
+        TraceIngestRequest(
+            run_id=claim.run_id,
+            trial_id=claim.trial_id,
+            attempt=1,
+            runner_type=RunnerType.HARBOR,
+            artifact_prefix=claim.artifact_prefix,
+        )
+    )
+    context = await DefaultGraderPipeline(factory, store, integration_settings).load_context(
+        claim.trial_id
+    )
+    grade = await TrajectoryGrader().evaluate(context)
+    assert (
+        context.turn_count
+        == context.trace.summary.turn_count
+        == grade.details["turn_count"]
+        == turns
+    )
+    assert grade.failure_tag == tag
+    assert (await context.get_span_payload(context.root_span().span_id))["output_summary"] == "done"

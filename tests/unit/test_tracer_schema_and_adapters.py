@@ -173,7 +173,8 @@ def test_events_accept_both_formats_and_unfinished_tools() -> None:
         ],
         request_for_trace(),
     )
-    assert spans[0].input_tokens == 20
+    assert spans[0].input_tokens == 300
+    assert spans[0].attributes["prismeval.unattributed_usage"] == {"input_tokens": 280}
     calls = [span for span in spans if span.span_type == SpanType.LLM_CALL]
     assert calls[0].cold_payload["messages"][0]["content"] == "prompt"
     assert calls[1].cold_payload["messages"] is None
@@ -367,3 +368,17 @@ def test_reported_cost_and_mixed_root(reported: float) -> None:
     spans = parse_events_to_spans([event, unknown, estimate], request_for_trace())
     assert spans[0].attributes["prismeval.cost_source"] == "estimated"
     assert spans[0].cost_usd == Decimal(str(reported)) + Decimal("0.0025")
+
+
+def test_atif_one_result_cannot_finish_two_calls_with_same_id() -> None:
+    from prismeval.tracer.atif_adapter import parse_atif_to_spans
+
+    call = {"tool_call_id": "duplicate", "function_name": "lookup", "arguments": {}}
+    step = {
+        "source": "agent",
+        "tool_calls": [call, call],
+        "observation": {"results": [{"source_call_id": "duplicate", "content": ""}]},
+    }
+    spans = parse_atif_to_spans({"steps": [step]}, request_for_trace(), execution={"exit_code": 1})
+    tools = [span for span in spans if span.span_type == SpanType.TOOL_CALL]
+    assert [span.status for span in tools] == [SpanStatus.OK, SpanStatus.ERROR]

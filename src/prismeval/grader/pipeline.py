@@ -78,7 +78,7 @@ class DefaultGraderPipeline:
         await self._writer.write_grades(
             trial_id=trial_id,
             items=items,
-            attempt=attempt,
+            attempt=context.attempt,
             lease_owner=lease_owner,
             expected_status=expected_status,
         )
@@ -94,7 +94,9 @@ class DefaultGraderPipeline:
             trial_id, grader_config=grader_config_override, regrade=True
         )
         items = await self._grade_items(context)
-        records = await self._writer.write_grades(trial_id=trial_id, items=items)
+        records = await self._writer.write_grades(
+            trial_id=trial_id, items=items, attempt=context.attempt
+        )
         return build_trial_grades(trial_id, records)
 
     async def _grade_items(self, context: GradeContext) -> list[GradeItem]:

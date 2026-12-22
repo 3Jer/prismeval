@@ -126,6 +126,7 @@ async def test_trace_and_grade_constraints_and_cascades(
         }
         grade = {
             "trial_id": trial_id,
+            "attempt": 0,
             "grader_name": "example",
             "dimension": GradeDimension.OUTCOME,
             "passed": True,

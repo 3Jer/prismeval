@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from uuid import UUID
 
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from prismeval.db.models import GradeResult, Trial
@@ -48,6 +48,10 @@ def build_trial_grades(trial_id: UUID, records: Sequence[GradeRecord]) -> TrialG
     )
 
 
+def current_grades() -> Select[tuple[GradeResult]]:
+    return select(GradeResult).join(Trial).where(GradeResult.attempt == Trial.attempt)
+
+
 class GradeQueryService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -55,7 +59,5 @@ class GradeQueryService:
     async def get_trial_grades(self, trial_id: UUID) -> TrialGradesResult:
         if await self._session.scalar(select(Trial.id).where(Trial.id == trial_id)) is None:
             raise NotFoundError(f"Trial {trial_id} not found")
-        rows = await self._session.scalars(
-            select(GradeResult).where(GradeResult.trial_id == trial_id)
-        )
+        rows = await self._session.scalars(current_grades().where(Trial.id == trial_id))
         return build_trial_grades(trial_id, [GradeRecord.model_validate(row) for row in rows])

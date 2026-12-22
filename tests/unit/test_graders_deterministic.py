@@ -11,7 +11,7 @@ from prismeval.db.enums import SpanStatus, SpanType
 from prismeval.grader.context import GradeContext
 from prismeval.storage.local import LocalArtifactStore
 from prismeval.tracer.query import build_trace_tree
-from prismeval.tracer.schema import TraceSpanNode
+from prismeval.tracer.schema import SpanRecord, TraceSpanNode
 
 
 @pytest.fixture
@@ -474,3 +474,115 @@ async def test_estimated_budget(context: GradeContext) -> None:
     assert result.failure_tag == "BudgetExceeded"
     assert result.details["cost_source"] == "estimated"
     assert result.details["cache_write_tokens"] == 500
+
+
+def _treejcode_spans(
+    context: GradeContext, events: list[dict[str, Any]], atif: bool
+) -> list[SpanRecord]:
+    from prismeval.db.enums import RunnerType
+    from prismeval.runner.treejcode_agent import build_atif_trajectory
+    from prismeval.tracer.atif_adapter import parse_atif_to_spans
+    from prismeval.tracer.event_adapter import parse_events_to_spans
+    from prismeval.tracer.schema import TraceIngestRequest
+
+    request = TraceIngestRequest(
+        trial_id=context.trial_id,
+        run_id=context.run_id,
+        attempt=1,
+        runner_type=RunnerType.HARBOR,
+        artifact_prefix="trial",
+        exit_code=context.exit_code,
+    )
+    if atif:
+        trajectory = build_atif_trajectory("task", events).model_dump(exclude_none=True)
+        spans = parse_atif_to_spans(trajectory, request)
+    else:
+        spans = parse_events_to_spans(events, request)
+    nodes = [
+        TraceSpanNode(id=uuid4(), trial_id=context.trial_id, **span.model_dump()) for span in spans
+    ]
+    context.trace = build_trace_tree(context.trial_id, nodes, view="flat")
+    return spans
+
+
+@pytest.mark.parametrize("atif", [False, True])
+@pytest.mark.parametrize("mode", ["legacy", "complete", "truncated"])
+async def test_compaction_budget(context: GradeContext, atif: bool, mode: str) -> None:
+    from prismeval.grader.efficiency import EfficiencyGrader
+
+    usage = {
+        "input_tokens": 300,
+        "output_tokens": 10,
+        "cache_read_tokens": 20,
+        "cache_write_tokens": 5,
+    }
+    compact: dict[str, Any] = {
+        "type": "compact_event",
+        "turn": 2,
+        "tokens_before": 10000,
+        "tokens_after": 1000,
+    }
+    if mode != "legacy":
+        compact["usage"] = usage
+    events = [
+        {"type": "llm_response", "turn": 1, "usage": {"input_tokens": 100, "output_tokens": 10}},
+        {"type": "turn_start", "turn": 2},
+        compact,
+        {"type": "llm_response", "turn": 2, "usage": {"input_tokens": 150, "output_tokens": 10}},
+    ]
+    if mode != "truncated":
+        events.append(
+            {"type": "final", "usage": {**usage, "input_tokens": 550, "output_tokens": 30}}
+        )
+    spans = _treejcode_spans(context, events, atif)
+    summary = context.trace.summary
+    assert (summary.input_tokens, summary.output_tokens) == (550, 30)
+    assert (summary.cache_read_tokens, summary.cache_write_tokens) == (20, 5)
+    assert summary.turn_count == summary.llm_call_count == 2
+    assert spans[0].attributes.get("prismeval.unattributed_usage", {}) == (
+        usage if mode == "legacy" else {}
+    )
+    (event,) = context.spans_by_type(SpanType.COMPACT_EVENT)
+    assert (event.input_tokens, event.output_tokens) == ((0, 0) if mode == "legacy" else (300, 10))
+    context.grader_config = {"efficiency": {"max_tokens": 400}}
+    grade = await EfficiencyGrader().evaluate(context)
+    assert grade.details["total_tokens"] == 580 and grade.failure_tag == "BudgetExceeded"
+
+
+@pytest.mark.parametrize("atif", [False, True])
+@pytest.mark.parametrize(
+    "exit_code,partial,missing,errors",
+    [
+        (1, False, SpanStatus.ERROR, 2),
+        (0, False, SpanStatus.UNSET, 0),
+        (1, True, SpanStatus.ERROR, 1),
+        (0, True, SpanStatus.UNSET, 0),
+    ],
+)
+async def test_missing_tool_results(
+    context: GradeContext,
+    atif: bool,
+    exit_code: int,
+    partial: bool,
+    missing: SpanStatus,
+    errors: int,
+) -> None:
+    from prismeval.grader.trajectory import TrajectoryGrader
+
+    context.exit_code = exit_code
+    events = [
+        {
+            "type": "llm_response",
+            "tool_calls": [
+                {"id": name, "name": "ReadFile", "arguments": {}} for name in ("a", "b")
+            ],
+        }
+    ]
+    if partial:
+        events.append({"type": "tool_result", "tool_call_id": "b", "content": ""})
+    spans = _treejcode_spans(context, events, atif)
+    tools = {
+        s.cold_payload["tool_call_id"]: s.status for s in spans if s.span_type == SpanType.TOOL_CALL
+    }
+    assert tools == {"a": missing, "b": SpanStatus.OK if partial else missing}
+    assert (await TrajectoryGrader().evaluate(context)).details["tool_error_count"] == errors

@@ -87,7 +87,7 @@ Layer 1｜基础设施与领域模型层（Foundation & Storage）
 - `eval_runs`：一次评测实验（关联 Dataset、被测 Agent 名称/版本/脱敏配置快照、采样次数 `k`、汇总状态）。
 - `trials`：最小调度执行单元（`1 Case × sample_index`，承载 FSM 状态、`lease_owner / lease_expires_at`、`attempt`、耗时/Token/成本汇总、`artifact_prefix`）。
 - `trace_spans`：对齐 OTel GenAI 的嵌套 Span（`trace_id / span_id / parent_span_id / span_type / name / latency_ms / tokens / cost_usd / attributes / payload_ref`）。
-- `grade_results`：多维评分与归因结果（`grader_name / dimension / passed / score / failure_tag / reason / details`）。
+- `grade_results`：按 `trial_id / attempt / grader_name / dimension` 唯一存储评分与归因结果。重评只替换同次评分，Trial 详情、运行摘要与 badcase 仅读取当前 attempt。
 
 ### 4.2 `Trial` 有限状态机（FSM）
 

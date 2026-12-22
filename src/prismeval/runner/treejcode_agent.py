@@ -43,6 +43,11 @@ def _metrics(usage: dict[str, Any]) -> Metrics:
     writes = usage.get("cache_write_tokens")
     if writes is None:
         writes = usage.get("cache_creation_input_tokens")
+    if writes is not None:
+        try:
+            writes = max(0, int(writes))
+        except (TypeError, ValueError, OverflowError):
+            writes = None
     return Metrics(
         extra={"cache_write_tokens": writes} if writes is not None else None,
         prompt_tokens=usage.get("input_tokens"),
@@ -99,6 +104,8 @@ def build_atif_trajectory(
             )
             continue
         if event_type not in {"llm_response", "final"}:
+            if event_type in {"compact_event", "subagent"} and isinstance(event.get("usage"), dict):
+                usage_by_step.append(_metrics(event["usage"]))
             extension_events.append(event)
             continue
 
@@ -143,21 +150,27 @@ def build_atif_trajectory(
                 step["tool_calls"] = tool_calls
         steps.append(step)
 
+    # Session totals already include the individual calls. A truncated stream
+    # may have only the per-call counters, or a partial final usage object.
+    writes = max(
+        (final_usage.extra or {}).get("cache_write_tokens", 0),
+        sum((usage.extra or {}).get("cache_write_tokens", 0) for usage in usage_by_step),
+    )
     totals = {
-        "total_prompt_tokens": final_usage.prompt_tokens,
-        "total_completion_tokens": final_usage.completion_tokens,
-        "total_cached_tokens": final_usage.cached_tokens,
+        "total_prompt_tokens": max(
+            final_usage.prompt_tokens or 0, sum(usage.prompt_tokens or 0 for usage in usage_by_step)
+        ),
+        "total_completion_tokens": max(
+            final_usage.completion_tokens or 0,
+            sum(usage.completion_tokens or 0 for usage in usage_by_step),
+        ),
+        "total_cached_tokens": max(
+            final_usage.cached_tokens or 0, sum(usage.cached_tokens or 0 for usage in usage_by_step)
+        ),
+        "extra": {"cache_write_tokens": writes} if writes else None,
         "total_cost_usd": final_usage.cost_usd,
         "total_steps": len(steps),
     }
-    if totals["total_prompt_tokens"] is None:
-        totals["total_prompt_tokens"] = sum(usage.prompt_tokens or 0 for usage in usage_by_step)
-    if totals["total_completion_tokens"] is None:
-        totals["total_completion_tokens"] = sum(
-            usage.completion_tokens or 0 for usage in usage_by_step
-        )
-    if totals["total_cached_tokens"] is None:
-        totals["total_cached_tokens"] = sum(usage.cached_tokens or 0 for usage in usage_by_step)
     if totals["total_cost_usd"] is None:
         totals["total_cost_usd"] = fsum(usage.cost_usd or 0.0 for usage in usage_by_step)
     if extension_events:

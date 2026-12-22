@@ -82,6 +82,7 @@ async def test_promote_once_under_concurrency(
             session.add(
                 GradeResult(
                     trial_id=claim.trial_id,
+                    attempt=claim.attempt,
                     dimension=GradeDimension.OUTCOME,
                     grader_name="outcome",
                     passed=passed,

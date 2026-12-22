@@ -215,12 +215,14 @@ class TraceSpan(Base):
 class GradeResult(Base):
     __tablename__ = "grade_results"
     __table_args__ = (
-        UniqueConstraint("trial_id", "grader_name", "dimension"),
+        UniqueConstraint("trial_id", "attempt", "grader_name", "dimension"),
+        CheckConstraint("attempt >= 0", name="attempt_nonnegative"),
         CheckConstraint("score >= 0.0 AND score <= 1.0", name="score_range"),
     )
 
     id: Mapped[PrimaryKey]
     trial_id: Mapped[UUID] = mapped_column(ForeignKey("trials.id", ondelete="CASCADE"), index=True)
+    attempt: Mapped[int]
     grader_name: Mapped[str] = mapped_column(String(128))
     dimension: Mapped[GradeDimension] = mapped_column(_enum_type(GradeDimension, "grade_dimension"))
     passed: Mapped[bool]

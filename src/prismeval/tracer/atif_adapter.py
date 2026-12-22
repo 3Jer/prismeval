@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from typing import Any
 
 from prismeval.errors import TraceParseError
+from prismeval.storage.atif import is_atif_turn
 
 from .schema import (
     SpanBuilder,
@@ -64,18 +66,17 @@ def parse_atif_to_spans(
     for step in steps:
         if step["source"] != "agent":
             continue
-        tool_calls = objects(step.get("tool_calls"))
-        results = objects(object_fields(step.get("observation")).get("results"))
-        dispatch_only = step.get("llm_call_count") == 0
-        if dispatch_only and not tool_calls and not step.get("metrics") and not results:
+        if not is_atif_turn(step):
             if step.get("message") is not None:
                 builder.root_payload["output_summary"] = step["message"]
             builder.record_final_time(step.get("timestamp"))
             continue
+        tool_calls = objects(step.get("tool_calls"))
+        results = objects(object_fields(step.get("observation")).get("results"))
         turn += 1
         at = step.get("timestamp")
         builder.turn(turn, at=at, step_id=integer(step.get("step_id")))
-        if not dispatch_only:
+        if step.get("llm_call_count") != 0:
             metrics = object_fields(step.get("metrics"))
             latency = step.get("latency_ms")
             if latency is None:
@@ -92,9 +93,15 @@ def parse_atif_to_spans(
                 at=at,
                 latency=latency,
             )
+        by_call: defaultdict[str, deque[dict[str, Any]]] = defaultdict(deque)
+        for result in results:
+            if isinstance(source_id := result.get("source_call_id"), str):
+                by_call[source_id].append(result)
         for call in tool_calls:
             call_id = call.get("tool_call_id")
-            result = next((item for item in results if item.get("source_call_id") == call_id), {})
+            matches = by_call.get(call_id) if isinstance(call_id, str) else None
+            unfinished = not matches
+            result = matches.popleft() if matches else {}
             extra = object_fields(result.get("extra"))
             builder.tool(
                 turn,
@@ -102,6 +109,7 @@ def parse_atif_to_spans(
                 name=call.get("function_name"),
                 arguments=call.get("arguments"),
                 output=result.get("content"),
+                unfinished=unfinished,
                 is_error=extra.get("is_error") is True,
                 blocked_by_security=extra.get("blocked_by_security") is True,
                 security_layer=extra.get("security_layer"),

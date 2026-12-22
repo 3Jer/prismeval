@@ -26,6 +26,8 @@ from .pricing import estimate_cost_usd, normalize_cost
 type TraceSource = Literal["atif", "events", "fallback"]
 type TraceView = Literal["tree", "flat"]
 
+BILLABLE_SPAN_TYPES = (SpanType.LLM_CALL, SpanType.SUBAGENT, SpanType.COMPACT_EVENT)
+
 OPERATIONS = {
     SpanType.TRIAL: "trial",
     SpanType.TURN: "turn",
@@ -394,7 +396,7 @@ class SpanBuilder:
             **(usage or {}),
         )
         self.spans.append(span)
-        if kind in (SpanType.LLM_CALL, SpanType.SUBAGENT):
+        if kind in BILLABLE_SPAN_TYPES:
             self.billing.append(span)
         return span
 
@@ -545,6 +547,7 @@ class SpanBuilder:
                     "prismeval.strategy": short_text(event.get("strategy")),
                 },
                 payload={"summary": event.get("summary"), "event": event},
+                usage=usage_fields(object_fields(event.get("usage"))),
             )
         elif kind == "subagent":
             name = short_text(
@@ -633,16 +636,21 @@ class SpanBuilder:
         ):
             source = "estimated"
         self.root.attributes["prismeval.cost_source"] = source
-        metrics = (
-            sum_usage(self.billing)
-            if llms
-            else usage_fields(*fallback_usage, self.execution, self.request.model_dump())
-        )
-        if not llms:
-            independent = sum_usage(self.billing)
-            for field, value in independent.items():
-                if field not in metrics or metrics[field] == 0:
-                    metrics[field] = value
+        metrics = sum_usage(self.billing)
+        totals = usage_fields(*fallback_usage, self.execution, self.request.model_dump())
+        # Preserve the existing precedence of per-model prices over fallback costs.
+        fallback_cost = totals.pop("cost_usd", None)
+        if not llms and fallback_cost:
+            metrics["cost_usd"] = fallback_cost
+        # Session counters include calls already charged above. Keep any
+        # unallocated remainder on the root, without inventing a model call.
+        remainder = {}
+        for field, value in totals.items():
+            if value > metrics[field]:
+                remainder[field] = value - metrics[field]
+                metrics[field] = value
+        if remainder:
+            self.root.attributes["prismeval.unattributed_usage"] = remainder
         duration = count(self.execution.get("duration_ms", self.request.duration_ms))
         interval = timedelta(milliseconds=duration)
         self.root.ended_at = max(

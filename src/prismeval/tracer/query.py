@@ -13,6 +13,7 @@ from prismeval.errors import ArtifactNotFoundError, NotFoundError
 from prismeval.storage.base import ArtifactStore
 
 from .schema import (
+    BILLABLE_SPAN_TYPES,
     SpanPayloadResult,
     TraceSpanNode,
     TraceSummary,
@@ -42,8 +43,7 @@ def _summarize(spans: Sequence[TraceSpanNode]) -> TraceSummary:
         billable = [
             span
             for span in spans
-            if span.span_type in (SpanType.LLM_CALL, SpanType.SUBAGENT)
-            and span.span_id not in parents
+            if span.span_type in BILLABLE_SPAN_TYPES and span.span_id not in parents
         ]
     usage = sum_usage(billable)
     return TraceSummary(

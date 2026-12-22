@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from prismeval.config import Settings, get_settings
 from prismeval.errors import ExecutionTimeoutError, FatalExecutionError, RetryableExecutionError
+from prismeval.storage.atif import is_atif_turn
 from prismeval.storage.base import ArtifactStore
 
 from .artifacts import AttemptArtifactKeys, ExecutionArtifact, VerifierArtifact
@@ -485,7 +486,10 @@ async def _archive_trajectory(
     )
     if agent_steps:
         message = agent_steps[-1].get("message")
-        return len(agent_steps), message[:500] if isinstance(message, str) else None, metadata
+        turns = sum(is_atif_turn(step) for step in agent_steps)
+        return turns, message[:500] if isinstance(message, str) else None, metadata
+    if isinstance(steps, list):
+        return 0, None, metadata
 
     metrics = trajectory.get("final_metrics")
     total_steps = metrics.get("total_steps") if isinstance(metrics, dict) else None

@@ -416,3 +416,32 @@ async def test_atif_security_and_finish_metadata(tmp_path: Path) -> None:
     assert context.metadata["finish_reason"] == "max_iterations"
     assert context.metadata["max_turns_exceeded"] is True
     assert treejcode_agent.build_atif_trajectory("fix", [{"type": "final"}]).steps[-1].extra is None
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_atif_session_usage_includes_compaction_once(final: bool) -> None:
+    calls = [
+        {"type": "llm_response", "usage": {"input_tokens": 250, "output_tokens": 20}},
+        {
+            "type": "compact_event",
+            "usage": {
+                "input_tokens": 300,
+                "output_tokens": 10,
+                "cache_creation_input_tokens": "5",
+            },
+        },
+    ]
+    if final:
+        calls.append(
+            {
+                "type": "final",
+                "usage": {
+                    "input_tokens": 550,
+                    "output_tokens": 30,
+                    "cache_write_tokens": 5,
+                },
+            }
+        )
+    totals = treejcode_agent.build_atif_trajectory("task", calls).final_metrics
+    assert (totals.total_prompt_tokens, totals.total_completion_tokens) == (550, 30)
+    assert totals.extra["cache_write_tokens"] == 5
