@@ -283,33 +283,38 @@ class WorkerPool:
 
     async def _execute(self, state: _Execution) -> RunnerResult:
         claimed = state.claimed
-        async with asyncio.timeout(claimed.timeout_seconds):
+        runner = self._runner_lookup.get(claimed.runner_type.value)
+        request = TrialExecutionRequest(
+            run_id=claimed.run_id,
+            trial_id=claimed.trial_id,
+            case_id=claimed.case_id,
+            case_external_id=claimed.case_external_id,
+            sample_index=claimed.sample_index,
+            attempt=claimed.attempt,
+            prompt=claimed.case_prompt,
+            input_payload=claimed.case_input_payload,
+            agent_name=claimed.agent_name,
+            agent_version=claimed.agent_version,
+            agent_config=claimed.agent_config,
+            artifact_prefix=claimed.artifact_prefix,
+            timeout_seconds=claimed.timeout_seconds,
+        )
+
+        async def run_with_timeout() -> RunnerResult:
             if self._rate_limiter is not None:
                 await self._rate_limiter.acquire(
                     str(claimed.agent_config.get("rate_limit_key", "global")),
                     tokens=int(claimed.agent_config.get("estimated_tokens", 100)),
                     max_wait_seconds=claimed.timeout_seconds,
                 )
-            state.runner = self._runner_lookup.get(claimed.runner_type.value)
-            request = TrialExecutionRequest(
-                run_id=claimed.run_id,
-                trial_id=claimed.trial_id,
-                case_id=claimed.case_id,
-                case_external_id=claimed.case_external_id,
-                sample_index=claimed.sample_index,
-                attempt=claimed.attempt,
-                prompt=claimed.case_prompt,
-                input_payload=claimed.case_input_payload,
-                agent_name=claimed.agent_name,
-                agent_version=claimed.agent_version,
-                agent_config=claimed.agent_config,
-                artifact_prefix=claimed.artifact_prefix,
-                timeout_seconds=claimed.timeout_seconds,
-            )
-            if state.runner.requires_sandbox or claimed.agent_config.get("use_sandbox"):
-                async with self._sandbox:
-                    return await state.runner.run(request, self._artifact_store)
-            return await state.runner.run(request, self._artifact_store)
+            state.runner = runner
+            async with asyncio.timeout(claimed.timeout_seconds):
+                return await runner.run(request, self._artifact_store)
+
+        if runner.requires_sandbox or claimed.agent_config.get("use_sandbox"):
+            async with self._sandbox:
+                return await run_with_timeout()
+        return await run_with_timeout()
 
     async def _grade(self, claimed: ClaimedTrial) -> None:
         async with asyncio.timeout(claimed.timeout_seconds):
