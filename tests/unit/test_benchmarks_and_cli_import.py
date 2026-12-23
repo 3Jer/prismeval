@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tarfile
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -165,6 +166,60 @@ def test_verified_subset(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit) as exc:
         sync.main(["--cases", "unknown"])
     assert exc.value.code == 2
+
+
+def test_verified_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import sync_harbor_subset as sync
+
+    subset = sync.load_subset_spec(sync.DEFAULT_SUBSET)
+    full = sync.load_subset_spec(ROOT / "benchmarks/swebench-verified/subset.json")
+    assert (full.name, full.version) == ("swebench-verified", "v1")
+    assert full.source == subset.source
+    assert full.default_grader_config == subset.default_grader_config
+    ids = {case.external_id for case in full.cases}
+    assert len(ids) == 500
+    assert {case.external_id for case in subset.cases} <= ids
+    repos: Counter[str] = Counter()
+    for case in full.cases:
+        assert not (case.local_task_path or case.remote_task_name or case.source_ref)
+        prefix, issue = case.external_id.rsplit("-", 1)
+        repo = prefix.replace("__", "/")
+        assert issue.isdigit()
+        assert case.tags == ["swebench-verified", f"repo:{repo}"]
+        repos[repo] += 1
+    assert repos == {
+        "astropy/astropy": 22,
+        "django/django": 231,
+        "matplotlib/matplotlib": 34,
+        "mwaskom/seaborn": 2,
+        "pallets/flask": 1,
+        "psf/requests": 8,
+        "pydata/xarray": 22,
+        "pylint-dev/pylint": 10,
+        "pytest-dev/pytest": 19,
+        "scikit-learn/scikit-learn": 32,
+        "sphinx-doc/sphinx": 44,
+        "sympy/sympy": 75,
+    }
+
+
+def test_verified_50_preserves_cases_and_repository_mix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import sync_harbor_subset as sync
+
+    full = sync.load_subset_spec(ROOT / "benchmarks/swebench-verified/subset.json")
+    sample = sync.load_subset_spec(ROOT / "benchmarks/swebench-verified-50/subset.json")
+    assert (sample.name, sample.version) == ("swebench-verified-50", "v1")
+    assert sample.source == full.source
+    assert sample.default_grader_config == full.default_grader_config
+    original = {case.external_id: case for case in full.cases}
+    assert len(sample.cases) == 50
+    assert all(case == original[case.external_id] for case in sample.cases)
+    population = Counter(case.external_id.split("__")[0] for case in full.cases)
+    selected = Counter(case.external_id.split("__")[0] for case in sample.cases)
+    assert selected.keys() == population.keys()
+    assert all(abs(selected[repo] - size / 10) < 1 for repo, size in population.items())
 
 
 def test_subset_manifest_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

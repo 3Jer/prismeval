@@ -3,19 +3,26 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Response, status
 from fastapi.responses import StreamingResponse
 
 from prismeval.analytics.badcases import RunBadcasesResponse
+from prismeval.analytics.run_data import ExportFormat
 from prismeval.analytics.schemas import PassMode
 from prismeval.db.enums import EvalRunStatus, TrialStatus
 from prismeval.scheduler.events import RunEvent, format_sse
 from prismeval.scheduler.fsm import is_run_terminal
 
-from ..deps import Analytics, AppSettings, Badcases, EventBus, RunRepo, Scheduler
+from ..deps import Analytics, AppSettings, Badcases, EventBus, RunData, RunRepo, Scheduler
 from ..schemas.analytics import RunSummaryResponse
 from ..schemas.common import Limit, Offset, PaginatedResponse
-from ..schemas.eval_run import EvalRunCancelResponse, EvalRunCreate, EvalRunResponse, TrialResponse
+from ..schemas.eval_run import (
+    EvalRunCancelResponse,
+    EvalRunCreate,
+    EvalRunDeleteResponse,
+    EvalRunResponse,
+    TrialResponse,
+)
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -54,6 +61,27 @@ async def get_run_summary(
 ) -> RunSummaryResponse:
     summary = await service.get_run_summary(run_id, pass_mode)
     return RunSummaryResponse.model_validate(summary, from_attributes=True)
+
+
+@router.get("/{run_id}/export")
+async def export_run(
+    run_id: UUID,
+    service: RunData,
+    format: ExportFormat = ExportFormat.JSON,
+    pass_mode: PassMode = PassMode.OVERALL,
+) -> Response:
+    exported = await service.export_run(run_id, format, pass_mode)
+    return Response(
+        content=exported.content,
+        media_type=exported.media_type,
+        headers={"Content-Disposition": f'attachment; filename="{exported.filename}"'},
+    )
+
+
+@router.delete("/{run_id}")
+async def delete_run(run_id: UUID, service: RunData) -> EvalRunDeleteResponse:
+    result = await service.delete_run(run_id)
+    return EvalRunDeleteResponse.model_validate(result, from_attributes=True)
 
 
 @router.get("/{run_id}/trials")

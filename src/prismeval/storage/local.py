@@ -210,3 +210,103 @@ class LocalArtifactStore:
             return
         except OSError as exc:
             raise StorageError(f"Cannot delete artifact: {key!r}") from exc
+
+    async def list_keys(self, prefix: str) -> list[str]:
+        return await asyncio.to_thread(self._list_keys, prefix)
+
+    def _list_keys(self, prefix: str) -> list[str]:
+        target = self._resolve_key(prefix)
+        keys: list[str] = []
+        try:
+            with self._directory(target) as parent_fd:
+                mode = os.lstat(target.name, dir_fd=parent_fd).st_mode
+                if stat.S_ISLNK(mode):
+                    raise ArtifactPathError(f"Unsafe artifact path: {prefix!r}")
+                if stat.S_ISREG(mode):
+                    return [target.as_posix()]
+                if not stat.S_ISDIR(mode):
+                    raise ArtifactPathError(f"Artifact path is not a directory: {prefix!r}")
+                dir_fd = os.open(target.name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+                try:
+                    self._collect_dir_keys(dir_fd, target, keys)
+                finally:
+                    os.close(dir_fd)
+        except FileNotFoundError:
+            return []
+        except ArtifactPathError:
+            raise
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise ArtifactPathError(f"Unsafe artifact path: {prefix!r}") from exc
+            raise StorageError(f"Cannot list artifacts under: {prefix!r}") from exc
+        keys.sort()
+        return keys
+
+    def _collect_dir_keys(self, dir_fd: int, relative: Path, keys: list[str]) -> None:
+        for name in os.listdir(dir_fd):
+            child_rel = relative / name
+            mode = os.lstat(name, dir_fd=dir_fd).st_mode
+            if stat.S_ISLNK(mode):
+                raise ArtifactPathError(f"Unsafe artifact path: {child_rel.as_posix()!r}")
+            if stat.S_ISDIR(mode):
+                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+                try:
+                    self._collect_dir_keys(child_fd, child_rel, keys)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(mode):
+                keys.append(child_rel.as_posix())
+            else:
+                raise ArtifactPathError(f"Unsupported artifact entry: {child_rel.as_posix()!r}")
+
+    async def delete_prefix(self, prefix: str) -> int:
+        return await asyncio.to_thread(self._delete_prefix, prefix)
+
+    def _delete_prefix(self, prefix: str) -> int:
+        target = self._resolve_key(prefix)
+        try:
+            with self._directory(target) as parent_fd:
+                mode = os.lstat(target.name, dir_fd=parent_fd).st_mode
+                if stat.S_ISLNK(mode):
+                    raise ArtifactPathError(f"Unsafe artifact path: {prefix!r}")
+                if stat.S_ISREG(mode):
+                    os.unlink(target.name, dir_fd=parent_fd)
+                    return 1
+                if not stat.S_ISDIR(mode):
+                    raise ArtifactPathError(f"Artifact path is not a directory: {prefix!r}")
+                dir_fd = os.open(target.name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+                try:
+                    deleted = self._delete_dir_contents(dir_fd, target)
+                finally:
+                    os.close(dir_fd)
+                os.rmdir(target.name, dir_fd=parent_fd)
+                return deleted
+        except FileNotFoundError:
+            return 0
+        except ArtifactPathError:
+            raise
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise ArtifactPathError(f"Unsafe artifact path: {prefix!r}") from exc
+            raise StorageError(f"Cannot delete artifact prefix: {prefix!r}") from exc
+
+    def _delete_dir_contents(self, dir_fd: int, relative: Path) -> int:
+        deleted = 0
+        for name in os.listdir(dir_fd):
+            child_rel = relative / name
+            mode = os.lstat(name, dir_fd=dir_fd).st_mode
+            if stat.S_ISLNK(mode):
+                raise ArtifactPathError(f"Unsafe artifact path: {child_rel.as_posix()!r}")
+            if stat.S_ISDIR(mode):
+                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+                try:
+                    deleted += self._delete_dir_contents(child_fd, child_rel)
+                finally:
+                    os.close(child_fd)
+                os.rmdir(name, dir_fd=dir_fd)
+            elif stat.S_ISREG(mode):
+                os.unlink(name, dir_fd=dir_fd)
+                deleted += 1
+            else:
+                raise ArtifactPathError(f"Unsupported artifact entry: {child_rel.as_posix()!r}")
+        return deleted

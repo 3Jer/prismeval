@@ -19,6 +19,8 @@ export type CaseDiffStatus = typeof caseDiffStatuses[number];
 export type RunEventType = typeof runEventTypes[number];
 export type SpanStatus = "unset" | "ok" | "error";
 export type PassMode = "overall" | "outcome";
+export const exportFormats = ["json", "csv", "archive"] as const;
+export type ExportFormat = typeof exportFormats[number];
 
 export interface HealthResponse {
   status: "ok" | "degraded";
@@ -73,6 +75,14 @@ export interface EvalRunResponse extends Omit<EvalRunCreate, "case_ids"> {
 export interface EvalRunCancelResponse {
   run: EvalRunResponse;
   cancelled_pending_trials: number;
+}
+
+export interface EvalRunDeleteResponse {
+  run_id: string;
+  run_name: string;
+  status: EvalRunStatus;
+  deleted_trials: number;
+  deleted_artifact_files: number;
 }
 
 export interface TrialResponse {

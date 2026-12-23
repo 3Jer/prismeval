@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from itertools import batched
 from typing import TypedDict
 from uuid import UUID, uuid4
@@ -8,13 +9,24 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from prismeval.errors import NotFoundError, ValidationError
+from prismeval.errors import ConflictError, NotFoundError, ValidationError
 
 from ..engine import commit_on_success
 from ..enums import EvalRunStatus, RunnerType, TrialStatus
 from ..models import Case, Dataset, EvalRun, JsonObject, Trial
 
 _MAX_INT32 = 2**31 - 1
+_ACTIVE_RUN_STATUSES = (EvalRunStatus.PENDING, EvalRunStatus.RUNNING)
+_ACTIVE_TRIAL_STATUSES = (TrialStatus.PENDING, TrialStatus.RUNNING, TrialStatus.GRADING)
+
+
+@dataclass(frozen=True, slots=True)
+class DeletedRunRecord:
+    run_id: UUID
+    run_name: str
+    status: EvalRunStatus
+    deleted_trials: int
+    artifact_prefixes: tuple[str, ...]
 
 
 class _NewTrial(TypedDict):
@@ -181,3 +193,38 @@ class EvalRunRepository:
             .offset(offset)
         )
         return list(rows), total or 0
+
+    async def delete_run(self, run_id: UUID) -> DeletedRunRecord:
+        async with commit_on_success(self._session):
+            run = await self._session.scalar(
+                select(EvalRun).where(EvalRun.id == run_id).with_for_update()
+            )
+            if run is None:
+                raise NotFoundError(f"Run {run_id} not found")
+            if run.status in _ACTIVE_RUN_STATUSES:
+                raise ConflictError(
+                    f"Cannot delete active run {run_id} while status is {run.status.value}"
+                )
+            active_trials = await self._session.scalar(
+                select(func.count())
+                .select_from(Trial)
+                .where(Trial.run_id == run_id, Trial.status.in_(_ACTIVE_TRIAL_STATUSES))
+            )
+            if active_trials:
+                raise ConflictError(
+                    f"Cannot delete run {run_id} while {active_trials} trial(s) are still active"
+                )
+            prefixes = list(
+                await self._session.scalars(
+                    select(Trial.artifact_prefix).where(Trial.run_id == run_id)
+                )
+            )
+            record = DeletedRunRecord(
+                run_id=run.id,
+                run_name=run.name,
+                status=run.status,
+                deleted_trials=len(prefixes),
+                artifact_prefixes=tuple(dict.fromkeys(prefix for prefix in prefixes if prefix)),
+            )
+            await self._session.delete(run)
+        return record

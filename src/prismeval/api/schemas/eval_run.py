@@ -92,6 +92,14 @@ class EvalRunCancelResponse(BaseModel):
     cancelled_pending_trials: int
 
 
+class EvalRunDeleteResponse(BaseModel):
+    run_id: UUID
+    run_name: str
+    status: EvalRunStatus
+    deleted_trials: int
+    deleted_artifact_files: int
+
+
 class RunProgressResponse(ORMResponse):
     run_id: UUID
     status: EvalRunStatus

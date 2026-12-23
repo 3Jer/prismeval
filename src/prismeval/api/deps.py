@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from prismeval.analytics.badcases import BadcaseService
+from prismeval.analytics.run_data import RunDataService
 from prismeval.analytics.service import AnalyticsService
 from prismeval.config import Settings
 from prismeval.db.engine import probe_database
@@ -133,9 +134,14 @@ def get_badcases(session: Session) -> BadcaseService:
     return BadcaseService(session)
 
 
+def get_run_data_service(session: Session, artifact_store: ArtifactStoreDep) -> RunDataService:
+    return RunDataService(session, artifact_store)
+
+
 def get_pairwise_judge(settings: AppSettings, pipeline: GraderPipelineDep) -> PairwiseJudgeService:
     return PairwiseJudgeService(settings, pipeline.load_context)
 
 
 Badcases = Annotated[BadcaseService, Depends(get_badcases)]
+RunData = Annotated[RunDataService, Depends(get_run_data_service)]
 PairwiseJudge = Annotated[PairwiseJudgeService, Depends(get_pairwise_judge)]

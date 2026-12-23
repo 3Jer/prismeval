@@ -1,17 +1,20 @@
-import { ArrowRight, GitCompareArrows, Plus, RefreshCw, Search } from "lucide-react";
+import { ArrowRight, Download, GitCompareArrows, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { CreateRunModal } from "../components/CreateRunModal";
+import { DeleteRunModal } from "../components/DeleteRunModal";
 import { RunProgressBar } from "../components/RunProgressBar";
 import { StatusBadge } from "../components/StatusBadge";
 import { useRunEvents } from "../hooks/useRunEvents";
-import { cancelRun, errorMessage, getRunSummary, listRuns } from "../lib/api";
+import { cancelRun, downloadRunExport, errorMessage, getRunSummary, listRuns } from "../lib/api";
 import { formatCostUsd, formatDurationMs, formatPercent } from "../lib/format";
 import {
   gradeDimensions,
   runStatuses,
+  type EvalRunDeleteResponse,
   type EvalRunResponse,
   type EvalRunStatus,
+  type ExportFormat,
   type PassMode,
   type RunEvent,
   type RunSummary,
@@ -30,6 +33,7 @@ export function RunsConsolePage() {
   const [mode, setMode] = useState<PassMode>("overall");
   const [pair, setPair] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
+  const [deleteNotice, setDeleteNotice] = useState("");
   const observedStatuses = useRef(new Map<string, EvalRunStatus>());
 
   useEffect(() => {
@@ -57,6 +61,17 @@ export function RunsConsolePage() {
       ? { ...run, status: next } : run));
   }, []);
 
+  const handleDeleted = useCallback((result: EvalRunDeleteResponse) => {
+    observedStatuses.current.delete(result.run_id);
+    setPair((current) => current.filter((id) => id !== result.run_id));
+    setDeleteNotice(
+      `Deleted "${result.run_name}" (${result.deleted_trials} trials, ${result.deleted_artifact_files} artifact files removed).`,
+    );
+    const nextId = runs?.find((run) => run.id !== result.run_id)?.id;
+    setRuns((current) => (current ?? []).filter((run) => run.id !== result.run_id));
+    navigate(nextId ? `/runs/${nextId}` : "/runs", { replace: true });
+  }, [navigate, runs]);
+
   const selected = runId ?? runs?.[0]?.id;
   const searchText = search.trim().toLocaleLowerCase();
   const filtered = runs?.filter((run) =>
@@ -76,6 +91,14 @@ export function RunsConsolePage() {
           <Plus size={17} aria-hidden /> New Eval Run
         </button>
       </header>
+      {deleteNotice && (
+        <div className="notice flex items-center justify-between gap-3" role="status">
+          <span>{deleteNotice}</span>
+          <button type="button" className="button px-2 py-1 text-xs" onClick={() => setDeleteNotice("")}>
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="grid items-start gap-5 lg:grid-cols-[300px_minmax(0,1fr)] xl:grid-cols-[326px_minmax(0,1fr)]">
         <aside className="panel overflow-hidden" aria-label="Run list">
           <div className="grid gap-3 border-b border-stone-200 px-4 py-4">
@@ -157,7 +180,8 @@ export function RunsConsolePage() {
         </aside>
         {selected ? (
           <RunDetails key={selected} id={selected} mode={mode}
-            listedRun={runs?.find((run) => run.id === selected)} onStatus={updateStatus} />
+            listedRun={runs?.find((run) => run.id === selected)}
+            onStatus={updateStatus} onDeleted={handleDeleted} />
         ) : (
           <div className="panel px-6 py-12 text-center">
             <h2>{runs?.length === 0 ? "No evaluations yet" : "Run details"}</h2>
@@ -180,12 +204,13 @@ export function RunsConsolePage() {
 }
 
 function RunDetails({
-  id, mode, listedRun, onStatus,
+  id, mode, listedRun, onStatus, onDeleted,
 }: {
   id: string;
   mode: PassMode;
   listedRun?: EvalRunResponse;
   onStatus: (id: string, status: EvalRunStatus) => void;
+  onDeleted: (result: EvalRunDeleteResponse) => void;
 }) {
   const [summary, setSummary] = useState<RunSummary>();
   const [summaryError, setSummaryError] = useState("");
@@ -194,7 +219,12 @@ function RunDetails({
   const [cancelled, setCancelled] = useState(false);
   const [cancelError, setCancelError] = useState("");
   const [cancelling, setCancelling] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("json");
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const cancelRequest = useRef<AbortController>();
+  const exportRequest = useRef<AbortController>();
   const refreshTimer = useRef<ReturnType<typeof setTimeout>>();
   const loadSummary = useRef<() => void>(() => {});
 
@@ -243,6 +273,7 @@ function RunDetails({
   useEffect(() => () => {
     clearTimeout(refreshTimer.current);
     cancelRequest.current?.abort();
+    exportRequest.current?.abort();
   }, []);
 
   const knownStatus = cancelled ? "cancelled" : summary?.status ?? listedRun?.status;
@@ -285,6 +316,30 @@ function RunDetails({
     }
   }
 
+  async function triggerExport() {
+    if (exporting) return;
+    const controller = new AbortController();
+    exportRequest.current = controller;
+    setExporting(true);
+    setExportError("");
+    try {
+      const { filename, blob } = await downloadRunExport(id, exportFormat, mode, controller.signal);
+      if (controller.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      if (!controller.signal.aborted) setExportError(errorMessage(error));
+    } finally {
+      if (!controller.signal.aborted) setExporting(false);
+    }
+  }
+
   return (
     <section className="grid min-w-0 gap-5" aria-label="Run details">
       <div className="panel grid gap-4 p-5">
@@ -298,13 +353,37 @@ function RunDetails({
               <p className="muted mt-1 break-words">{summary.agent_name}@{summary.agent_version} · {summary.dataset_name}@{summary.dataset_version} · {summary.runner_type}</p>
             ) : listedRun && <p className="muted mt-1 break-words">{listedRun.agent_name}@{listedRun.agent_version} · {listedRun.runner_type}</p>}
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button className="button" onClick={refresh} disabled={refreshing}>
               <RefreshCw size={15} aria-hidden /> {refreshing ? "Refreshing…" : "Refresh summary"}
             </button>
-            {isActive(status) && (
+            <div className="flex items-center gap-1.5">
+              <label className="sr-only" htmlFor={`export-format-${id}`}>Export format</label>
+              <select
+                id={`export-format-${id}`}
+                className="input w-auto py-1.5 text-xs"
+                value={exportFormat}
+                onChange={(event) => setExportFormat(event.target.value as ExportFormat)}
+                disabled={exporting}
+              >
+                <option value="json">JSON report</option>
+                <option value="csv">CSV table</option>
+                <option value="archive">Archive (.tar.gz)</option>
+              </select>
+              <button className="button" onClick={() => void triggerExport()} disabled={exporting}>
+                <Download size={15} aria-hidden /> {exporting ? "Exporting…" : "Export"}
+              </button>
+            </div>
+            {isActive(status) ? (
               <button className="button button-danger" onClick={() => void cancel()} disabled={cancelling}>
                 {cancelling ? "Cancelling…" : "Cancel Run"}
+              </button>
+            ) : status !== undefined && (
+              <button
+                className="button button-danger"
+                onClick={() => setConfirmingDelete(true)}
+              >
+                <Trash2 size={15} aria-hidden /> Delete Run
               </button>
             )}
           </div>
@@ -323,10 +402,23 @@ function RunDetails({
           </p>
         )}
         {cancelError && <p className="notice notice-error" role="alert">{cancelError}</p>}
+        {exportError && <p className="notice notice-error" role="alert">{exportError}</p>}
       </div>
       {summaryError && <p className="notice notice-error" role="alert">{summaryError}</p>}
       {!activeSummary && !summaryError && <p className="notice" role="status">Loading run summary…</p>}
       {activeSummary && <RunResults summary={activeSummary} />}
+      {confirmingDelete && (
+        <DeleteRunModal
+          runId={id}
+          runName={name ?? id}
+          totalTrials={summary?.total_trials ?? listedRun?.total_trials}
+          onClose={() => setConfirmingDelete(false)}
+          onDeleted={(result) => {
+            setConfirmingDelete(false);
+            onDeleted(result);
+          }}
+        />
+      )}
     </section>
   );
 }

@@ -2,7 +2,9 @@ import type {
   DatasetResponse,
   EvalRunCancelResponse,
   EvalRunCreate,
+  EvalRunDeleteResponse,
   EvalRunResponse,
+  ExportFormat,
   GateEvaluateRequest,
   GateResult,
   HealthResponse,
@@ -116,6 +118,42 @@ export const getRunSummary = (id: string, mode: PassMode, signal?: AbortSignal) 
   request<RunSummary>(`${runPath(id)}/summary?pass_mode=${mode}`, { signal });
 export const cancelRun = (id: string, signal?: AbortSignal) =>
   post<EvalRunCancelResponse>(`${runPath(id)}/cancel`, undefined, signal);
+export const deleteRun = (id: string, signal?: AbortSignal) =>
+  request<EvalRunDeleteResponse>(runPath(id), { method: "DELETE", signal });
+export function exportRunUrl(id: string, format: ExportFormat, mode: PassMode): string {
+  const query = new URLSearchParams({ format, pass_mode: mode });
+  return `${API_BASE}${runPath(id)}/export?${query}`;
+}
+export function parseFilenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const match = /filename="?([^";\r\n]+)"?/i.exec(header);
+  return match?.[1]?.trim() || fallback;
+}
+export async function downloadRunExport(
+  id: string,
+  format: ExportFormat,
+  mode: PassMode,
+  signal?: AbortSignal,
+): Promise<{ filename: string; blob: Blob }> {
+  let response: Response;
+  try {
+    response = await fetch(exportRunUrl(id, format, mode), { signal });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError(0, "Could not reach the PrismEval API. Check that the backend is running.");
+  }
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => undefined);
+    throw new ApiError(
+      response.status,
+      errorDetail(body) ?? `Export failed (HTTP ${response.status}).`,
+    );
+  }
+  const ext = format === "archive" ? "tar.gz" : format;
+  const fallback = `run-${id.slice(0, 8)}.${ext}`;
+  const filename = parseFilenameFromDisposition(response.headers.get("content-disposition"), fallback);
+  return { filename, blob: await response.blob() };
+}
 export const runEventsUrl = (id: string) => `${API_BASE}${runPath(id)}/events`;
 
 export const getTrial = (id: string, signal?: AbortSignal) =>

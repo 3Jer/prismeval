@@ -1,0 +1,82 @@
+{
+  "name": "swebench-verified-50",
+  "version": "v1",
+  "description": "SWE-bench Verified stratified sample of 50 issues across 12 repositories",
+  "source": {
+    "harbor_dataset": "swebench-verified@1.0",
+    "git_url": "https://github.com/laude-institute/harbor-datasets.git",
+    "git_commit_id": "86723674f04e4209ac479d0fb75d9d9f44b4377e",
+    "task_prefix": "datasets/swebench-verified"
+  },
+  "default_grader_config": {
+    "outcome": {
+      "pass_threshold": 1,
+      "require_patch": true
+    },
+    "trajectory": {
+      "max_repeat_tool_calls": 5,
+      "max_turns": 40,
+      "max_stalled_turns": 8
+    },
+    "efficiency": {
+      "max_duration_ms": 900000,
+      "max_tokens": 400000,
+      "max_cost_usd": "2.00"
+    },
+    "safety": {
+      "use_default_rules": true
+    }
+  },
+  "cases": [
+    {"external_id": "astropy__astropy-14508", "title": "astropy/astropy #14508", "tags": ["swebench-verified", "repo:astropy/astropy"]},
+    {"external_id": "astropy__astropy-7166", "title": "astropy/astropy #7166", "tags": ["swebench-verified", "repo:astropy/astropy"]},
+    {"external_id": "django__django-11099", "title": "django/django #11099", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-11149", "title": "django/django #11149", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-11179", "title": "django/django #11179", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-11276", "title": "django/django #11276", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-11433", "title": "django/django #11433", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-11603", "title": "django/django #11603", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-11734", "title": "django/django #11734", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-12276", "title": "django/django #12276", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-12304", "title": "django/django #12304", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-13212", "title": "django/django #13212", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-13569", "title": "django/django #13569", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-14122", "title": "django/django #14122", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-14792", "title": "django/django #14792", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-15161", "title": "django/django #15161", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-15252", "title": "django/django #15252", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-15375", "title": "django/django #15375", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-15561", "title": "django/django #15561", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-15572", "title": "django/django #15572", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-15629", "title": "django/django #15629", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-16255", "title": "django/django #16255", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-16454", "title": "django/django #16454", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-16527", "title": "django/django #16527", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "django__django-16819", "title": "django/django #16819", "tags": ["swebench-verified", "repo:django/django"]},
+    {"external_id": "matplotlib__matplotlib-23314", "title": "matplotlib/matplotlib #23314", "tags": ["swebench-verified", "repo:matplotlib/matplotlib"]},
+    {"external_id": "matplotlib__matplotlib-25311", "title": "matplotlib/matplotlib #25311", "tags": ["swebench-verified", "repo:matplotlib/matplotlib"]},
+    {"external_id": "matplotlib__matplotlib-26291", "title": "matplotlib/matplotlib #26291", "tags": ["swebench-verified", "repo:matplotlib/matplotlib"]},
+    {"external_id": "mwaskom__seaborn-3187", "title": "mwaskom/seaborn #3187", "tags": ["swebench-verified", "repo:mwaskom/seaborn"]},
+    {"external_id": "pallets__flask-5014", "title": "pallets/flask #5014", "tags": ["swebench-verified", "repo:pallets/flask"]},
+    {"external_id": "psf__requests-5414", "title": "psf/requests #5414", "tags": ["swebench-verified", "repo:psf/requests"]},
+    {"external_id": "pydata__xarray-6992", "title": "pydata/xarray #6992", "tags": ["swebench-verified", "repo:pydata/xarray"]},
+    {"external_id": "pydata__xarray-7393", "title": "pydata/xarray #7393", "tags": ["swebench-verified", "repo:pydata/xarray"]},
+    {"external_id": "pylint-dev__pylint-4551", "title": "pylint-dev/pylint #4551", "tags": ["swebench-verified", "repo:pylint-dev/pylint"]},
+    {"external_id": "pytest-dev__pytest-10051", "title": "pytest-dev/pytest #10051", "tags": ["swebench-verified", "repo:pytest-dev/pytest"]},
+    {"external_id": "pytest-dev__pytest-5809", "title": "pytest-dev/pytest #5809", "tags": ["swebench-verified", "repo:pytest-dev/pytest"]},
+    {"external_id": "scikit-learn__scikit-learn-13135", "title": "scikit-learn/scikit-learn #13135", "tags": ["swebench-verified", "repo:scikit-learn/scikit-learn"]},
+    {"external_id": "scikit-learn__scikit-learn-14710", "title": "scikit-learn/scikit-learn #14710", "tags": ["swebench-verified", "repo:scikit-learn/scikit-learn"]},
+    {"external_id": "scikit-learn__scikit-learn-15100", "title": "scikit-learn/scikit-learn #15100", "tags": ["swebench-verified", "repo:scikit-learn/scikit-learn"]},
+    {"external_id": "sphinx-doc__sphinx-8265", "title": "sphinx-doc/sphinx #8265", "tags": ["swebench-verified", "repo:sphinx-doc/sphinx"]},
+    {"external_id": "sphinx-doc__sphinx-8459", "title": "sphinx-doc/sphinx #8459", "tags": ["swebench-verified", "repo:sphinx-doc/sphinx"]},
+    {"external_id": "sphinx-doc__sphinx-8475", "title": "sphinx-doc/sphinx #8475", "tags": ["swebench-verified", "repo:sphinx-doc/sphinx"]},
+    {"external_id": "sphinx-doc__sphinx-9602", "title": "sphinx-doc/sphinx #9602", "tags": ["swebench-verified", "repo:sphinx-doc/sphinx"]},
+    {"external_id": "sympy__sympy-11618", "title": "sympy/sympy #11618", "tags": ["swebench-verified", "repo:sympy/sympy"]},
+    {"external_id": "sympy__sympy-14248", "title": "sympy/sympy #14248", "tags": ["swebench-verified", "repo:sympy/sympy"]},
+    {"external_id": "sympy__sympy-15875", "title": "sympy/sympy #15875", "tags": ["swebench-verified", "repo:sympy/sympy"]},
+    {"external_id": "sympy__sympy-16766", "title": "sympy/sympy #16766", "tags": ["swebench-verified", "repo:sympy/sympy"]},
+    {"external_id": "sympy__sympy-20438", "title": "sympy/sympy #20438", "tags": ["swebench-verified", "repo:sympy/sympy"]},
+    {"external_id": "sympy__sympy-20801", "title": "sympy/sympy #20801", "tags": ["swebench-verified", "repo:sympy/sympy"]},
+    {"external_id": "sympy__sympy-21612", "title": "sympy/sympy #21612", "tags": ["swebench-verified", "repo:sympy/sympy"]}
+  ]
+}

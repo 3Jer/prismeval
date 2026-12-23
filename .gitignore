@@ -42,5 +42,9 @@ docs/reports/*
 # Synced external Harbor benchmark tasks and generated manifests
 benchmarks/swebench-verified-12/tasks/
 benchmarks/swebench-verified-12/manifest.json
+benchmarks/swebench-verified/tasks/
+benchmarks/swebench-verified/manifest*.json
+benchmarks/swebench-verified-50/tasks/
+benchmarks/swebench-verified-50/manifest*.json
 benchmarks/capability-bench/tasks/
 benchmarks/capability-bench/manifest*.json

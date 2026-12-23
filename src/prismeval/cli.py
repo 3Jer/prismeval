@@ -18,6 +18,7 @@ from prismeval.analytics.badcases import BadcaseService, PromoteBadcaseRequest, 
 from prismeval.analytics.gate import ABSOLUTE_RULES, COMPARATIVE_RULES
 from prismeval.analytics.metrics import validate_bootstrap_options
 from prismeval.analytics.render import render_diff_report, render_gate_result, render_run_summary
+from prismeval.analytics.run_data import ExportFormat, RunDataService
 from prismeval.analytics.schemas import GateConfig, PassMode
 from prismeval.analytics.service import AnalyticsService
 from prismeval.api.schemas.dataset import DatasetCreate, DatasetResponse
@@ -311,6 +312,55 @@ async def _run_analytics_command(args: argparse.Namespace, settings: Settings) -
                 return await _import_dataset(args, session)
         if args.command == "run":
             return await _run_command(args, settings, sessions)
+        if args.command == "export-run":
+            artifacts = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
+            async with sessions() as session:
+                exported = await RunDataService(session, artifacts).export_run(
+                    args.run_id, ExportFormat(args.format), args.pass_mode
+                )
+            output_path: Path | None = args.output
+            if output_path is None and args.format == ExportFormat.ARCHIVE.value:
+                output_path = Path(exported.filename)
+            if output_path is not None:
+
+                def _write_export(target: Path, data: bytes) -> None:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+
+                await asyncio.to_thread(_write_export, output_path, exported.content)
+                print(f"Exported {args.format} to {output_path}")
+            else:
+                sys.stdout.buffer.write(exported.content)
+                sys.stdout.buffer.flush()
+            return 0
+        if args.command == "delete-run":
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    print(
+                        "prismeval delete-run: pass --yes to confirm deletion "
+                        "in non-interactive mode",
+                        file=sys.stderr,
+                    )
+                    return 2
+                answer = input(
+                    f"Permanently delete run {args.run_id} and its artifacts? [y/N]: "
+                ).strip()
+                if answer.lower() not in {"y", "yes"}:
+                    print("Aborted", file=sys.stderr)
+                    return 1
+            artifacts = await asyncio.to_thread(LocalArtifactStore, settings.artifact_dir)
+            async with sessions() as session:
+                deleted = await RunDataService(session, artifacts).delete_run(args.run_id)
+            if args.format == "json":
+                print(deleted.model_dump_json(indent=2))
+            else:
+                print(
+                    f"Deleted run {deleted.run_id} "
+                    f"({deleted.run_name}, status={deleted.status.value})\n"
+                    f"deleted_trials: {deleted.deleted_trials}\n"
+                    f"deleted_artifact_files: {deleted.deleted_artifact_files}"
+                )
+            return 0
 
         if args.command == "badcases":
             async with sessions() as session:
@@ -419,6 +469,28 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--wait", action="store_true")
     run.add_argument("--inline-worker", action="store_true")
     _add_concurrency_options(run)
+
+    exporter = commands.add_parser("export-run", help="Export run data as JSON, CSV, or tar.gz")
+    exporter.add_argument("run_id", type=UUID)
+    exporter.add_argument(
+        "--format",
+        choices=("json", "csv", "archive"),
+        default="json",
+    )
+    exporter.add_argument(
+        "--pass-mode",
+        type=PassMode,
+        choices=list(PassMode),
+        default=PassMode.OVERALL,
+    )
+    exporter.add_argument("-o", "--output", type=Path)
+
+    deleter = commands.add_parser(
+        "delete-run", help="Delete a terminal run and its stored artifacts"
+    )
+    deleter.add_argument("run_id", type=UUID)
+    deleter.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    deleter.add_argument("--format", choices=("table", "json"), default="table")
 
     badcases = commands.add_parser("badcases", help="Group failed trials by failure tag")
     badcases.add_argument("run_id", type=UUID)

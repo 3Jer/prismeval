@@ -29,7 +29,7 @@
 
 ```text
 Layer 6｜实验对比与交互层（Analytics, API, CLI & Web UI）
-        Pass@k / Pass^k · 配对 Bootstrap CI Diff · Badcase 聚合与沉淀 · CI 门禁 · 3 页 React 看板
+        Pass@k / Pass^k · 配对 Bootstrap CI Diff · Badcase 聚合与沉淀 · Run 导出(JSON/CSV/tar.gz)与终态删除 · CI 门禁 · 3 页 React 看板
 ──────────────────────────────────────────────────────────────────────────────────────────
 Layer 5｜多维评分与归因层（Grader & Attribution）
         outcome(verifier reward) · trajectory(参数错误/重复/空转停滞/超轮次)

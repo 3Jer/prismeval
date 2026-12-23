@@ -42,6 +42,9 @@ PYTEST_ARGS            ?=
 REPORT                 ?= real-coding
 TARGET_DATASET         ?= coding-regression:v1
 RUBRIC                 ?= 优先考虑正确性、边界条件处理与改动最小化
+FORMAT                 ?= json
+OUT                    ?=
+YES                    ?= 0
 
 # ===== 内部辅助宏 =====
 sq = '$(subst ','\'',$(1))'
@@ -77,8 +80,8 @@ _CONFIG_FLAGS_EXPLICIT := $(strip $(foreach v,MODEL PERMISSION_MODE NO_HOOKS NO_
 _CAP_TIMEOUT_ARG := $(if $(filter command line,$(origin TIMEOUT)),,TIMEOUT=$(CAP_TIMEOUT))
 
 .PHONY: help sync lint fmt test up down api web worker smoke-treejcode bundle config eval eval-safety \
-        sync-swebench sync-capability eval-dev eval-holdout eval-full \
-        badcases promote ab diff gate pairwise \
+        sync-swebench sync-swebench-full sync-swebench-50 sync-capability eval-dev eval-holdout eval-full \
+        badcases promote export-run delete-run ab diff gate pairwise \
         check test-unit test-int test-docker test-web
 
 help: ## 显示所有常用命令说明
@@ -126,6 +129,14 @@ smoke-treejcode: ## 宿主机 5 秒冒烟验证 TreeJCode headless 模式与模�
 
 sync-swebench: ## 同步并导入 SWE-bench Verified 12 题子集
 	uv run python scripts/sync_harbor_subset.py
+
+sync-swebench-full: ## 同步并导入 SWE-bench Verified 全部 500 题
+	uv run python scripts/sync_harbor_subset.py --subset benchmarks/swebench-verified/subset.json
+
+sync-swebench-50: ## 同步并导入 SWE-bench Verified 50 题分层样本
+	uv run python scripts/sync_harbor_subset.py \
+		--subset benchmarks/swebench-verified-50/subset.json \
+		--tasks-dir benchmarks/swebench-verified/tasks
 
 sync-capability: ## 同步并导入 36 题 6 域能力矩阵（含 full / dev / holdout 三套数据集）
 	uv run python scripts/sync_harbor_subset.py \
@@ -225,6 +236,14 @@ badcases: ## 聚合查看某次 Run 的 Badcase (用法: make badcases RUN_ID=<u
 promote: ## 将失败 Trial 一键沉淀进回归集 (用法: make promote TRIAL_ID=<uuid> [TARGET_DATASET=coding-regression:v1])
 	@test -n "$(TRIAL_ID)" || (echo "用法: make promote TRIAL_ID=<uuid> [TARGET_DATASET=coding-regression:v1]" >&2 && exit 2)
 	uv run prismeval promote-badcase "$(TRIAL_ID)" --target-dataset "$(TARGET_DATASET)"
+
+export-run: ## 导出指定 Run 测试数据 (用法: make export-run RUN_ID=<uuid> [FORMAT=json|csv|archive] [OUT=...])
+	@test -n "$(RUN_ID)" || (echo "用法: make export-run RUN_ID=<uuid> [FORMAT=json|csv|archive] [OUT=...]" >&2 && exit 2)
+	uv run prismeval export-run $(call sq,$(RUN_ID)) --format $(call sq,$(FORMAT))$(if $(OUT), --output $(call sq,$(OUT)))
+
+delete-run: ## 删除指定终态 Run 及其冷存储产物 (用法: make delete-run RUN_ID=<uuid> [YES=1])
+	@test -n "$(RUN_ID)" || (echo "用法: make delete-run RUN_ID=<uuid> [YES=1]" >&2 && exit 2)
+	uv run prismeval delete-run $(call sq,$(RUN_ID))$(if $(filter 1,$(YES)), --yes)
 
 ab: ## 运行双版本真实 A/B 实验 (用法: make ab BASE_CONFIG=... CAND_CONFIG=... [REPORT=real-coding])
 	$(CHECK_TREEJCODE_ENV)

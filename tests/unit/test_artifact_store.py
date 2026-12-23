@@ -104,3 +104,52 @@ def test_jsonl_ref_rejects_invalid_line_numbers(ref: str) -> None:
 
     with pytest.raises(ArtifactPathError):
         parse_jsonl_ref(ref)
+
+
+async def test_list_keys_and_delete_prefix(store, tmp_path: Path) -> None:
+    assert await store.list_keys("runs/missing") == []
+    assert await store.delete_prefix("runs/missing") == 0
+
+    await store.put_bytes("runs/r1/trials/t2/attempt_1/events.jsonl", b"{}\n")
+    await store.put_bytes("runs/r1/trials/t1/attempt_1/execution.json", b"{}")
+    await store.put_bytes("runs/r2/trials/t3/attempt_1/execution.json", b"{}")
+
+    assert await store.list_keys("runs/r1") == [
+        "runs/r1/trials/t1/attempt_1/execution.json",
+        "runs/r1/trials/t2/attempt_1/events.jsonl",
+    ]
+    assert await store.list_keys("runs/r1/trials/t1/attempt_1/execution.json") == [
+        "runs/r1/trials/t1/attempt_1/execution.json"
+    ]
+
+    deleted = await store.delete_prefix("runs/r1")
+    assert deleted == 2
+    assert await store.list_keys("runs/r1") == []
+    assert not (tmp_path / "artifacts/runs/r1").exists()
+    assert await store.list_keys("runs/r2") == ["runs/r2/trials/t3/attempt_1/execution.json"]
+    assert await store.delete_prefix("runs/r1") == 0
+
+
+async def test_list_keys_and_delete_prefix_reject_symlinks_and_bad_prefixes(
+    store, tmp_path: Path
+) -> None:
+    from prismeval.errors import ArtifactPathError
+
+    for bad in ("", "../x", "/etc", "runs/r1/"):
+        with pytest.raises(ArtifactPathError):
+            await store.list_keys(bad)
+        with pytest.raises(ArtifactPathError):
+            await store.delete_prefix(bad)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"keep")
+    root = tmp_path / "artifacts"
+    (root / "runs" / "r-link").mkdir(parents=True)
+    (root / "runs" / "r-link" / "escape").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ArtifactPathError):
+        await store.list_keys("runs/r-link")
+    with pytest.raises(ArtifactPathError):
+        await store.delete_prefix("runs/r-link")
+    assert (outside / "secret.txt").read_bytes() == b"keep"

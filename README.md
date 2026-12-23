@@ -122,6 +122,25 @@ make eval-dev CONFIG=/tmp/treejcode-flash.json NAME=treejcode-v1-dev VERSION=v1 
 make eval-holdout CONFIG=/tmp/treejcode-flash.json NAME=treejcode-v1-holdout VERSION=v1 K=3 CONCURRENCY=2
 ```
 
+#### 运行 SWE-bench Verified 全量题集
+
+[全量清单](benchmarks/swebench-verified/subset.json) 包含 12 个仓库的 500 道题，与精选子集使用相同的 Harbor 提交和评分配置。启动 MySQL 并完成迁移后，运行 `make sync-swebench-full` 下载、校验并导入 `swebench-verified:v1`。重复同步会复用本地任务并跳过已导入的版本。
+
+完成 TreeJCode 独立运行时打包和配置后，可执行以下命令。首次全量评测会逐题拉取所需镜像并消耗模型额度，建议先用下方精选子集验证环境。
+
+```bash
+make eval DATASET=swebench-verified:v1 NAME=treejcode-swe-full K=1 TIMEOUT=900 CONCURRENCY=1
+```
+
+#### 运行 SWE-bench Verified 50 题分层样本
+
+[固定清单](benchmarks/swebench-verified-50/subset.json) 覆盖全部 12 个仓库和 4 档难度，按每题修复测试与回归测试数量分层，详见[分布对照](docs/specs/swebench-verified.md)。与全量集共用任务目录，只下载缺失的样本，评分配置相同。
+
+```bash
+make sync-swebench-50
+make eval DATASET=swebench-verified-50:v1 NAME=treejcode-swe-50 K=1 TIMEOUT=900 CONCURRENCY=1
+```
+
 #### 运行 SWE-bench Verified 精选子集
 
 [子集清单](benchmarks/swebench-verified-12/subset.json) 固定了 Harbor 的 Git 提交，覆盖 12 个仓库各一题。完成上面的服务初始化、独立运行时打包和配置后执行以下命令。同步需要访问 GitHub，首次评测还需拉取各题 Docker 镜像。

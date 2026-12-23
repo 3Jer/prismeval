@@ -566,3 +566,19 @@ def test_smoke_treejcode_and_pairwise_judge_model(tmp_path: Path) -> None:
     assert pw_model.returncode == 0, pw_model.stderr
     assert "--model" in pw_model.stdout
     assert "deepseek-reasoner" in pw_model.stdout
+
+
+def test_export_and_delete_run_targets(tmp_path: Path) -> None:
+    run_id = "00000000-0000-0000-0000-000000000001"
+    out_file = tmp_path / "run.tar.gz"
+    exp = _run_make("-n", "export-run", f"RUN_ID={run_id}", "FORMAT=archive", f"OUT={out_file}")
+    assert exp.returncode == 0, exp.stderr
+    assert f"prismeval export-run '{run_id}' --format 'archive' --output '{out_file}'" in exp.stdout
+
+    del_default = _run_make("-n", "delete-run", f"RUN_ID={run_id}")
+    assert del_default.returncode == 0, del_default.stderr
+    assert "--yes" not in del_default.stdout
+
+    del_yes = _run_make("-n", "delete-run", f"RUN_ID={run_id}", "YES=1")
+    assert del_yes.returncode == 0, del_yes.stderr
+    assert f"prismeval delete-run '{run_id}' --yes" in del_yes.stdout
