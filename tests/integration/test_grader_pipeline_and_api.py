@@ -516,13 +516,14 @@ async def test_expired_grade_does_not_follow_failed_retry(
     assert (item["attempt"], item["error_type"]) == (2, "ExecutionError")
     for result in [item, (await client.get(url)).json()]:
         assert result["graded"] is False
-        assert result["primary_failure_tag"] is None and result["failure_tags"] == []
+        assert result["primary_failure_tag"] == "ExecutionError"
+        assert result["failure_tags"] == ["ExecutionError"]
     assert summary["safety_violation_count"] == summary["graded_trials"] == 0
-    assert summary["failure_tag_counts"] == {}
+    assert summary["failure_tag_counts"] == {"ExecutionError": 1}
     badcases = (await client.get(f"/api/runs/{first.run_id}/badcases")).json()
     (group,) = badcases["groups"]
-    assert group["failure_tag"] == "Uncategorized"
-    assert group["trials"][0]["failure_tags"] == []
+    assert group["failure_tag"] == "ExecutionError"
+    assert group["trials"][0]["failure_tags"] == ["ExecutionError"]
 
 
 @pytest.mark.parametrize(

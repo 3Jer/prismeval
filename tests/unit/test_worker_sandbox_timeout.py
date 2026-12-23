@@ -233,3 +233,138 @@ async def test_interrupt_cancels_sandbox_queue_wait_without_running_cleanup(
 
     release.set()
     assert (await holder_task).exit_code == 0
+
+
+async def test_timeout_persists_partial_trace_metrics_and_duration(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from prismeval.db.enums import EvalRunStatus, TrialStatus
+    from prismeval.scheduler.store import RunProgress, TransitionResult, TrialMetrics
+    from prismeval.tracer.schema import TraceIngestRequest, TraceIngestResult
+
+    transitions: list[dict[str, Any]] = []
+
+    class _RecordingStore:
+        async def transition_trial(
+            self,
+            trial_id: Any,
+            *,
+            worker_id: str,
+            attempt: int,
+            from_status: TrialStatus,
+            to_status: TrialStatus,
+            lease_seconds: float | None = None,
+            metrics: TrialMetrics | None = None,
+            error_type: str | None = None,
+            error_message: str | None = None,
+        ) -> TransitionResult:
+            del worker_id, lease_seconds
+            transitions.append(
+                {
+                    "from_status": from_status,
+                    "to_status": to_status,
+                    "metrics": metrics,
+                    "error_type": error_type,
+                    "error_message": error_message,
+                }
+            )
+            now = datetime.now(UTC)
+            trial = SimpleNamespace(
+                id=trial_id,
+                case_id=uuid4(),
+                sample_index=0,
+                status=to_status,
+                attempt=attempt,
+                lease_owner=None,
+                error_type=error_type,
+                duration_ms=metrics.duration_ms if metrics else None,
+            )
+            progress = RunProgress(
+                run_id=uuid4(),
+                status=EvalRunStatus.COMPLETED,
+                total_trials=1,
+                counts={to_status: 1},
+                started_at=now,
+                completed_at=now,
+                updated_at=now,
+            )
+            return TransitionResult(
+                trial=cast(Any, trial), progress=progress, run_status_changed=False
+            )
+
+    class _NoopBus:
+        async def publish_run_event(self, event: Any) -> None:
+            del event
+
+    class _PartialTraceIngestor:
+        def __init__(self, result: TraceIngestResult | None) -> None:
+            self.requests: list[TraceIngestRequest] = []
+            self._result = result
+
+        async def ingest(self, request: TraceIngestRequest) -> TraceIngestResult:
+            self.requests.append(request)
+            if self._result is None:
+                raise RuntimeError("trace unavailable")
+            return self._result
+
+    claimed = _make_claimed(timeout_seconds=10)
+    ingested = TraceIngestResult(
+        trial_id=claimed.trial_id,
+        trace_id="a" * 32,
+        attempt=1,
+        source="events",
+        span_count=5,
+        payload_count=4,
+        duration_ms=304212,
+        exit_code=1,
+        input_tokens=1200,
+        output_tokens=300,
+        cache_read_tokens=800,
+        cost_usd=Decimal("0.0042"),
+        turn_count=5,
+    )
+    ingestor = _PartialTraceIngestor(ingested)
+    pool = WorkerPool(
+        settings=Settings(worker_concurrency=1, sandbox_concurrency=1),
+        store=cast(SchedulerStore, _RecordingStore()),
+        runner_lookup=RunnerRegistry(),
+        artifact_store=LocalArtifactStore(tmp_path),
+        event_bus=cast(RunEventBus, _NoopBus()),
+        trace_ingestor=ingestor,
+        enable_reaper=False,
+    )
+
+    state = _Execution(claimed)
+    state.execution_started_at = 0.0
+    await pool._finish_error(state, TimeoutError())
+    assert len(ingestor.requests) == 1
+    assert ingestor.requests[0].duration_ms is not None and ingestor.requests[0].duration_ms >= 0
+    assert transitions[-1]["to_status"] == TrialStatus.TIMEOUT
+    assert transitions[-1]["error_type"] == "ExecutionTimeout"
+    assert transitions[-1]["metrics"] == TrialMetrics(
+        exit_code=1,
+        duration_ms=304212,
+        input_tokens=1200,
+        output_tokens=300,
+        cache_read_tokens=800,
+        cost_usd=Decimal("0.0042"),
+        turn_count=5,
+    )
+
+    # Fallback to wall-clock elapsed_ms when trace ingestion fails.
+    pool._trace_ingestor = _PartialTraceIngestor(None)
+    state_fallback = _Execution(claimed)
+    state_fallback.execution_started_at = 0.0
+    await pool._finish_error(state_fallback, TimeoutError())
+    assert transitions[-1]["to_status"] == TrialStatus.TIMEOUT
+    assert transitions[-1]["metrics"] is not None
+    assert transitions[-1]["metrics"].duration_ms is not None
+    assert transitions[-1]["metrics"].duration_ms > 0
+
+    # Grading timeout must not overwrite already-persisted execution metrics.
+    state_grading = _Execution(claimed, status=TrialStatus.GRADING)
+    await pool._finish_error(state_grading, TimeoutError())
+    assert transitions[-1]["to_status"] == TrialStatus.FAILED
+    assert transitions[-1]["error_type"] == "GradingTimeout"
+    assert transitions[-1]["metrics"] is None

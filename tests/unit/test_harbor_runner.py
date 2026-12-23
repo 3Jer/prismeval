@@ -719,6 +719,96 @@ def test_optional_host_env_validation(name: str) -> None:
         )
 
 
+async def test_non_secret_and_scalar_host_env_not_over_redacted(
+    tmp_path: Path,
+    execution_request: TrialExecutionRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "sk-live-secret-12345"
+    base_url = "https://proxy.example.internal/v1"
+    monkeypatch.setenv("TREEJCODE_API_KEY", secret)
+    monkeypatch.setenv("TREEJCODE_BASE_URL", base_url)
+    monkeypatch.setenv("TREEJCODE_PROVIDER", "deepseek")
+    monkeypatch.setenv("TREEJCODE_MODEL", "deepseek-flash")
+    monkeypatch.setenv("TREEJCODE_MAX_TOKENS", "16384")
+    monkeypatch.setenv("TREEJCODE_THINKING_ENABLED", "false")
+    monkeypatch.setenv("TREEJCODE_THINKING_BUDGET", "0")
+    monkeypatch.setenv("CUSTOM_FLAG", "true")
+    monkeypatch.setenv("SHORT_TAG", "dev")
+    execution_request.agent_config = {
+        "harbor": {
+            "agent": {
+                "env_from_host": [
+                    "TREEJCODE_API_KEY",
+                    "TREEJCODE_BASE_URL",
+                    "TREEJCODE_PROVIDER",
+                    "TREEJCODE_MODEL",
+                ],
+                "optional_env_from_host": [
+                    "TREEJCODE_MAX_TOKENS",
+                    "TREEJCODE_THINKING_ENABLED",
+                    "TREEJCODE_THINKING_BUDGET",
+                    "CUSTOM_FLAG",
+                    "SHORT_TAG",
+                ],
+            }
+        }
+    }
+
+    class VerifierEchoTrial(FakeTrial):
+        async def run(self) -> FakeResult:
+            result = await super().run()
+            (self.path / "verifier" / "test-stdout.txt").write_text(
+                '{"patch_exists": true, "resolved": false, "provider": "deepseek", '
+                '"model": "deepseek-flash", "max_tokens": 16384, "budget": 0, '
+                f'"env": "dev", "key": "{secret}", "url": "{base_url}"}}\n'
+                "FAILED test_no_false_negatives\n"
+            )
+            (self.path / "agent" / "events.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "llm_response",
+                        "model": "deepseek-flash",
+                        "message": f"using {secret} at {base_url} false true",
+                    }
+                )
+                + "\n"
+            )
+            return result
+
+    created: list[Any] = []
+
+    async def factory(config: Any, trial_id: UUID) -> FakeTrial:
+        created.append(config)
+        return VerifierEchoTrial(config)
+
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    runner = HarborRunner(work_dir=tmp_path / "work", trial_factory=factory)
+    await runner.run(execution_request, store)
+
+    assert created[0].agent.env == {}
+    verifier = await store.get_json("trial/attempt_1/verifier.json")
+    stdout = verifier["stdout"]
+    assert secret not in stdout and base_url not in stdout
+    assert "[REDACTED]" in stdout
+    for preserved in (
+        '"patch_exists": true',
+        '"resolved": false',
+        '"provider": "deepseek"',
+        '"model": "deepseek-flash"',
+        '"max_tokens": 16384',
+        '"budget": 0',
+        '"env": "dev"',
+        "test_no_false_negatives",
+    ):
+        assert preserved in stdout
+
+    events_text = (await store.get_bytes("trial/attempt_1/events.jsonl")).decode("utf-8")
+    assert secret not in events_text and base_url not in events_text
+    assert '"model": "deepseek-flash"' in events_text
+    assert "false true" in events_text
+
+
 def test_capture_patch_includes_only_untracked_text_and_preserves_index(tmp_path: Path) -> None:
     import subprocess
 

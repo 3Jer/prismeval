@@ -104,3 +104,58 @@ def test_failure_selection_and_provenance(status: str, passed: bool | None, expe
             "evidence_span_ids": ["s"],
         }
         assert "_badcase_source" not in source.input_payload
+
+
+def test_ungraded_timeout_and_failed_trial_attribution() -> None:
+    from prismeval.analytics.badcases import regression_case
+    from prismeval.grader.query import build_trial_grades
+
+    trial_id = uuid4()
+    timeout_grades = build_trial_grades(
+        trial_id,
+        [],
+        trial_status=TrialStatus.TIMEOUT,
+        error_type="ExecutionTimeout",
+    )
+    assert not timeout_grades.graded
+    assert timeout_grades.overall_passed is None
+    assert timeout_grades.primary_failure_tag == "ExecutionTimeout"
+    assert timeout_grades.failure_tags == ["ExecutionTimeout"]
+    assert timeout_grades.attribution_reason == "Trial timed out (ExecutionTimeout)"
+
+    failed_grades = build_trial_grades(
+        trial_id,
+        [],
+        trial_status=TrialStatus.FAILED,
+        error_type="FatalExecutionError",
+        error_message="container crashed",
+    )
+    assert failed_grades.primary_failure_tag == "ExecutionError"
+    assert failed_grades.failure_tags == ["ExecutionError"]
+    assert (
+        failed_grades.attribution_reason == "Trial failed (FatalExecutionError): container crashed"
+    )
+
+    pending_grades = build_trial_grades(trial_id, [], trial_status=TrialStatus.PENDING)
+    assert pending_grades.primary_failure_tag is None
+    assert pending_grades.failure_tags == []
+
+    source = Case(
+        id=uuid4(),
+        external_id="slow-task",
+        title="Slow Task",
+        prompt="solve",
+        tags=["bench"],
+        input_payload={},
+        grader_config={},
+    )
+    trial = Trial(
+        id=trial_id,
+        case_id=source.id,
+        run_id=uuid4(),
+        status=TrialStatus.TIMEOUT,
+        error_type="ExecutionTimeout",
+    )
+    promoted = regression_case(source, trial, timeout_grades, uuid4(), "slow-task", [])
+    assert promoted.tags == ["bench", "badcase", "failure:ExecutionTimeout"]
+    assert promoted.input_payload["_badcase_source"]["primary_failure_tag"] == "ExecutionTimeout"

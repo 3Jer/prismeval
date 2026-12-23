@@ -7,6 +7,7 @@ import socket
 from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -22,7 +23,12 @@ from prismeval.errors import (
 from prismeval.grader.base import GraderPipeline, NoopGraderPipeline
 from prismeval.runner.base import AgentRunner, RunnerLookup, RunnerResult, TrialExecutionRequest
 from prismeval.storage.base import ArtifactStore
-from prismeval.tracer import NoopTraceIngestor, TraceIngestor, TraceIngestRequest
+from prismeval.tracer import (
+    NoopTraceIngestor,
+    TraceIngestor,
+    TraceIngestRequest,
+    TraceIngestResult,
+)
 
 from .events import RunEvent, RunEventBus, TrialEventPayload
 from .fsm import ACTIVE_TRIAL_STATUSES, resolve_retry_or_fail
@@ -40,6 +46,7 @@ class _Execution:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     operation: asyncio.Task[Any] | None = None
     runner: AgentRunner | None = None
+    execution_started_at: float | None = None
     lease_lost: bool = False
     run_cancelled: bool = False
 
@@ -308,6 +315,7 @@ class WorkerPool:
                     max_wait_seconds=claimed.timeout_seconds,
                 )
             state.runner = runner
+            state.execution_started_at = monotonic()
             async with asyncio.timeout(claimed.timeout_seconds):
                 return await runner.run(request, self._artifact_store)
 
@@ -350,17 +358,50 @@ class WorkerPool:
             target = TrialStatus.FAILED
             logger.exception("Trial execution failed", extra=state.log_context)
 
+        elapsed_ms = (
+            int((monotonic() - state.execution_started_at) * 1000)
+            if state.status == TrialStatus.RUNNING and state.execution_started_at is not None
+            else None
+        )
+        ingested: TraceIngestResult | None = None
         try:
             if (
                 state.status == TrialStatus.RUNNING
                 and target in (TrialStatus.TIMEOUT, TrialStatus.FAILED)
                 and (timed_out or retryable or isinstance(error, FatalExecutionError))
             ):
-                await self._ingest_trace_best_effort(state, error)
+                ingested = await self._ingest_trace_best_effort(
+                    state, error, duration_ms=elapsed_ms
+                )
         finally:
             await self._cleanup(state)
         state.check_active()
-        await self._transition(state, target, error_type=error_type, error_message=error_message)
+        metrics: TrialMetrics | None = None
+        if state.status == TrialStatus.RUNNING and target in (
+            TrialStatus.TIMEOUT,
+            TrialStatus.FAILED,
+        ):
+            if ingested is not None and ingested.span_count > 0:
+                metrics = TrialMetrics(
+                    exit_code=ingested.exit_code,
+                    duration_ms=(
+                        ingested.duration_ms if ingested.duration_ms is not None else elapsed_ms
+                    ),
+                    input_tokens=ingested.input_tokens,
+                    output_tokens=ingested.output_tokens,
+                    cache_read_tokens=ingested.cache_read_tokens,
+                    cost_usd=ingested.cost_usd,
+                    turn_count=ingested.turn_count,
+                )
+            elif elapsed_ms is not None:
+                metrics = TrialMetrics(duration_ms=elapsed_ms)
+        await self._transition(
+            state,
+            target,
+            metrics=metrics,
+            error_type=error_type,
+            error_message=error_message,
+        )
 
     async def _ingest_trace(
         self,
@@ -369,9 +410,12 @@ class WorkerPool:
         *,
         result: RunnerResult | None = None,
         error: Exception | None = None,
-    ) -> None:
+        duration_ms: int | None = None,
+    ) -> TraceIngestResult:
         metrics = result.model_dump(exclude={"output_summary", "metadata"}) if result else {}
-        await self._trace_ingestor.ingest(
+        if result is None and duration_ms is not None:
+            metrics["duration_ms"] = duration_ms
+        return await self._trace_ingestor.ingest(
             TraceIngestRequest(
                 trial_id=claimed.trial_id,
                 run_id=claimed.run_id,
@@ -389,16 +433,23 @@ class WorkerPool:
             )
         )
 
-    async def _ingest_trace_best_effort(self, state: _Execution, error: Exception) -> None:
+    async def _ingest_trace_best_effort(
+        self, state: _Execution, error: Exception, *, duration_ms: int | None = None
+    ) -> TraceIngestResult | None:
         try:
             async with asyncio.timeout(min(10, state.claimed.timeout_seconds)):
-                await state.perform(self._ingest_trace(state.claimed, state.status, error=error))
+                return await state.perform(
+                    self._ingest_trace(
+                        state.claimed, state.status, error=error, duration_ms=duration_ms
+                    )
+                )
         except LeaseLostError:
             raise
         except Exception:
             logger.warning(
                 "Could not persist partial Trial trace", exc_info=True, extra=state.log_context
             )
+            return None
 
     async def _transition(
         self,

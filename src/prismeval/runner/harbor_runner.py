@@ -64,6 +64,41 @@ _RETRYABLE_ERRORS = {
 }
 _DOCKER_PROJECT_LABEL = "com.docker.compose.project"
 _DOCKER_PROJECT_FORMAT = '{{.ID}}\t{{.Label "com.docker.compose.project"}}'
+_SENSITIVE_ENV_SUFFIXES = (
+    "API_KEY",
+    "APIKEY",
+    "ACCESS_TOKEN",
+    "AUTH_TOKEN",
+    "REFRESH_TOKEN",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "PRIVATE_KEY",
+    "COOKIE",
+    "AUTH",
+)
+_NON_SECRET_ENV_SUFFIXES = (
+    "MODEL",
+    "PROVIDER",
+    "ENABLED",
+    "DISABLED",
+    "MAX_TOKENS",
+    "THINKING_BUDGET",
+    "BUDGET",
+    "TIMEOUT",
+    "TIMEOUT_SEC",
+    "TIMEOUT_SECONDS",
+    "TEMPERATURE",
+    "TOP_P",
+    "LOG_LEVEL",
+)
+_TRIVIAL_REDACT_VALUES = frozenset({"true", "false", "yes", "no", "on", "off", "null", "none"})
+_NUMERIC_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_MIN_SENSITIVE_REDACT_LEN = 4
+_MIN_GENERIC_REDACT_LEN = 8
 
 
 # Use Bash for NUL-delimited filenames even when the environment defaults to sh.
@@ -413,9 +448,40 @@ async def _read_result_file(trial_dir: Path, subdir: str, filename: str) -> byte
         return None
 
 
+def _matches_env_suffix(name: str, suffixes: tuple[str, ...]) -> bool:
+    upper = name.upper()
+    return any(upper == suffix or upper.endswith(f"_{suffix}") for suffix in suffixes)
+
+
+def _should_redact_host_env(name: str, value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if stripped.lower() in _TRIVIAL_REDACT_VALUES or _NUMERIC_VALUE_RE.fullmatch(stripped):
+        return False
+    if _matches_env_suffix(name, _NON_SECRET_ENV_SUFFIXES):
+        return False
+    min_len = (
+        _MIN_SENSITIVE_REDACT_LEN
+        if _matches_env_suffix(name, _SENSITIVE_ENV_SUFFIXES)
+        else _MIN_GENERIC_REDACT_LEN
+    )
+    return len(stripped) >= min_len
+
+
 class _HostRedactor:
     def __init__(self, values: list[str]) -> None:
-        self.values = sorted(set(values), key=len, reverse=True)
+        self.values = sorted({v for v in values if v}, key=len, reverse=True)
+
+    @classmethod
+    def from_host_env(cls, env: dict[str, str], names: list[str]) -> _HostRedactor:
+        return cls(
+            [
+                env[name]
+                for name in names
+                if name in env and _should_redact_host_env(name, env[name])
+            ]
+        )
 
     def text(self, text: str) -> str:
         for value in self.values:
@@ -703,7 +769,7 @@ class HarborRunner:
             for name in options.get(key, [])
             if name in config.agent.env
         ]
-        redact = _HostRedactor([config.agent.env[name] for name in names])
+        redact = _HostRedactor.from_host_env(config.agent.env, names)
         patch: str | None = None
         log_context = {
             "run_id": str(request.run_id),
@@ -746,7 +812,7 @@ class HarborRunner:
                         logger.debug(
                             "Could not close Harbor trial logger",
                             extra=log_context,
-                            exc_info=not names,
+                            exc_info=not redact.values,
                         )
                 raise FatalExecutionError(_MULTISTEP_UNSUPPORTED)
 
@@ -763,7 +829,7 @@ class HarborRunner:
                     logger.debug(
                         "Could not capture Harbor workspace diff",
                         extra=log_context,
-                        exc_info=not names,
+                        exc_info=not redact.values,
                     )
 
             if self._capture_git_diff:
@@ -803,12 +869,12 @@ class HarborRunner:
                         logger.warning(
                             "Could not archive cancelled Harbor trial",
                             extra=log_context,
-                            exc_info=not names,
+                            exc_info=not redact.values,
                         )
                 raise
 
         except Exception as exc:
-            if names:
+            if redact.values:
                 message = redact.text(str(exc))
                 if isinstance(
                     exc, (ExecutionTimeoutError, RetryableExecutionError, FatalExecutionError)

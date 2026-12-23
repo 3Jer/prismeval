@@ -429,6 +429,11 @@ async def test_worker_traces(
     url = f"/api/v1/trials/{trial['id']}"
     state = (await client.get(url)).json()
     assert state["status"] == status and state["error_type"] == error_type
+    if mode == "timeout":
+        assert state["duration_ms"] is not None and state["turn_count"] == 1
+        grades = (await client.get(f"{url}/grades")).json()
+        assert grades["primary_failure_tag"] == "ExecutionTimeout"
+        assert grades["failure_tags"] == ["ExecutionTimeout"]
     tree = (await client.get(f"{url}/trace")).json()
     if source is None:
         assert tree["spans"] == []

@@ -125,7 +125,13 @@ def count_failure_tags(trials: Iterable[TrialAnalyticsItem]) -> dict[str, int]:
 def _trial_item(
     trial: Trial, grades: Sequence[GradeRecord], pass_mode: PassMode
 ) -> TrialAnalyticsItem:
-    result = build_trial_grades(trial.id, grades)
+    result = build_trial_grades(
+        trial.id,
+        grades,
+        trial_status=trial.status,
+        error_type=trial.error_type,
+        error_message=trial.error_message,
+    )
     overall = evaluate_trial_pass(trial.status, grades)
     outcome = evaluate_trial_pass(trial.status, grades, PassMode.OUTCOME)
     return TrialAnalyticsItem(

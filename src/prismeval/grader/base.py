@@ -19,6 +19,7 @@ class FailureTag(StrEnum):
     TOOL_EXECUTION_ERROR = "ToolExecutionError"
     IDLE_TURNS = "IdleTurns"
     VERIFIER_INVALID = "VerifierInvalid"
+    EXECUTION_TIMEOUT = "ExecutionTimeout"
     EXECUTION_ERROR = "ExecutionError"
     JUDGE_ERROR = "JudgeError"
     VERIFIER_FAILED = "VerifierFailed"

@@ -229,6 +229,13 @@ class TraceIngestResult(BaseModel):
     span_count: int
     payload_count: int
     payload_key: str | None = None
+    duration_ms: int | None = None
+    exit_code: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cost_usd: Decimal = Decimal("0")
+    turn_count: int = 0
 
 
 def usage_fields(*sources: dict[str, Any]) -> dict[str, Any]:

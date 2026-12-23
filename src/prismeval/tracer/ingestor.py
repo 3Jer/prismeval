@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from decimal import Decimal
 from typing import Any, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from prismeval.db.enums import SpanType
 from prismeval.db.models import Trial
 from prismeval.errors import ArtifactNotFoundError, StorageError, TraceParseError
 from prismeval.storage.base import ArtifactStore
@@ -127,6 +129,13 @@ class DefaultTraceIngestor:
             lease_owner=request.lease_owner,
             expected_status=request.expected_status,
         )
+        root = next((span for span in spans if span.span_type == SpanType.TRIAL), None)
+        exit_code = (
+            root.attributes.get("prismeval.exit_code") if root is not None else request.exit_code
+        )
+        turn_count = (
+            int(root.attributes.get("prismeval.turn_count") or 0) if root is not None else 0
+        )
         return TraceIngestResult(
             trial_id=request.trial_id,
             trace_id=make_trace_id(request.trial_id),
@@ -135,6 +144,13 @@ class DefaultTraceIngestor:
             span_count=len(spans),
             payload_count=payload_count,
             payload_key=payload_key,
+            duration_ms=root.latency_ms if root is not None else request.duration_ms,
+            exit_code=exit_code if isinstance(exit_code, int) else request.exit_code,
+            input_tokens=root.input_tokens if root is not None else 0,
+            output_tokens=root.output_tokens if root is not None else 0,
+            cache_read_tokens=root.cache_read_tokens if root is not None else 0,
+            cost_usd=root.cost_usd if root is not None else Decimal("0"),
+            turn_count=turn_count,
         )
 
     async def _with_trial_context(self, request: TraceIngestRequest) -> TraceIngestRequest:

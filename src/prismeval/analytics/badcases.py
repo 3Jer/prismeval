@@ -144,6 +144,8 @@ class BadcaseService:
                     Trial.case_id,
                     Trial.sample_index,
                     Trial.status,
+                    Trial.error_type,
+                    Trial.error_message,
                     Trial.duration_ms,
                     Trial.cost_usd,
                 )
@@ -153,7 +155,13 @@ class BadcaseService:
         )
         items = []
         for trial, external_id, title in trials:
-            grades = build_trial_grades(trial.id, records[trial.id, trial.attempt])
+            grades = build_trial_grades(
+                trial.id,
+                records[trial.id, trial.attempt],
+                trial_status=trial.status,
+                error_type=trial.error_type,
+                error_message=trial.error_message,
+            )
             if is_badcase(trial, grades):
                 items.append(
                     BadcaseTrialItem(

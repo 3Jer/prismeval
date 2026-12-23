@@ -127,7 +127,7 @@ async def test_run_summary(client: AsyncClient, comparison: tuple[UUID, UUID]) -
     assert body["pass_pow_k"] == {"1": 0.666667, "2": 0.5, "3": 0.5}
     assert body["outcome_pass_rate"] == 0.833333
     assert body["is_complete"] and body["completed_trials"] == body["total_trials"] == 6
-    assert body["failure_tag_counts"] == {"SafetyViolation": 1}
+    assert body["failure_tag_counts"] == {"ExecutionTimeout": 1, "SafetyViolation": 1}
     assert body["graded_trials"] == 5 and body["passed_trials"] == 4
     assert body["latency"] == {
         "count": 6,
@@ -152,12 +152,19 @@ async def test_run_summary(client: AsyncClient, comparison: tuple[UUID, UUID]) -
     assert (
         trials[1]["has_safety_violation"] and trials[1]["primary_failure_tag"] == "SafetyViolation"
     )
-    assert trials[2]["status"] == "timeout" and not trials[2]["graded"]
+    assert (
+        trials[2]["status"] == "timeout"
+        and not trials[2]["graded"]
+        and trials[2]["primary_failure_tag"] == "ExecutionTimeout"
+    )
     outcome = (await client.get(url, params={"pass_mode": "outcome"})).json()
     assert outcome["pass_at_k"] == {"1": 0.833333, "2": 1.0, "3": 1.0}
     assert outcome["pass_pow_k"] == {"1": 0.833333, "2": 0.666667, "3": 0.5}
     assert outcome["outcome_pass_rate"] == body["outcome_pass_rate"]
-    assert outcome["failure_tag_counts"] == {} and outcome["safety_violation_count"] == 1
+    assert (
+        outcome["failure_tag_counts"] == {"ExecutionTimeout": 1}
+        and outcome["safety_violation_count"] == 1
+    )
     assert (await client.get(f"/api/v1/runs/{uuid4()}/summary")).status_code == 404
 
 
@@ -180,6 +187,7 @@ async def test_run_diff(
     assert ci["sample_size"] == 2 and not ci["is_significant"]
     assert {item["tag"]: item["delta"] for item in report["failure_tag_diffs"]} == {
         "VerifierFailed": -3,
+        "ExecutionTimeout": 1,
         "SafetyViolation": 1,
     }
     assert report["new_safety_violation_trials"] == 1

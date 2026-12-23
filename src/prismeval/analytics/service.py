@@ -77,6 +77,7 @@ class AnalyticsService:
                     Trial.cost_usd,
                     Trial.turn_count,
                     Trial.error_type,
+                    Trial.error_message,
                     raiseload=True,
                 ),
             )
