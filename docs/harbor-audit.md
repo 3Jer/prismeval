@@ -61,6 +61,7 @@
 ## 3. Docker 容器命名与跨进程清场机制
 
 - **创建阶段的内核探测**：`Trial.create()` 在返回前初始化 Docker 环境。Linux 任务的生效网络策略含非 `public` 模式时，Docker 环境构造器首次可能通过同步 `subprocess.run(timeout=30)` 执行 `docker container run --rm` 内核探测。探测早于 `trial.run()` 与调用者对 `MultiStepTrial` 的检查，也早于正常 Trial Compose 容器的启动。
+- **出站控制**：PrismEval 在 attempt 副本中把环境、Agent、Verifier 网络策略设为 `no-network`，并在工作线程执行 `Trial.create()`。Harbor 的 `resolve_trial_network_plan` 将 `agent.extra_allowed_hosts` 合入 Agent 执行阶段。TreeJCode 继承 `BaseAgent`，须显式从运行时端点提取主机。Docker 通过 nftables 与 GOST 透明代理限制 TCP，保留本地流量、解析器 DNS 和 ICMP。被拒绝的 HTTP 请求仍可能完成与透明代理的 TCP 握手，测试应检查应用层响应。参见[评测网络隔离](specs/harbor-offline.md)。
 - `Trial` 最多会为单次 Trial 创建两类 Docker 环境 `session_id`：
   1. Agent 环境（`_init_agent_environment()`）：`session_id = f"{self.config.trial_name}__env"`；
   2. 独立 Verifier 环境（`_separate_verifier_session_id(key)`，单步任务 `key="trial"`，多步任务为步骤名，超 63 字符时在尾部截断并追加哈希）：`session_id = f"{self.config.trial_name}__verifier__{key}"`。

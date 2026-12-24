@@ -327,20 +327,7 @@ def _write_harbor_task(path: Path, configuration: str) -> None:
     "configuration, expected_error",
     [
         ('[[steps]]\nname = "prepare"\n', "Multi-step Harbor tasks are not supported"),
-        ('[environment]\nnetwork_mode = "no-network"\n', "agent environment.*kernel probe"),
-        (
-            '[agent]\nnetwork_mode = "allowlist"\nallowed_hosts = ["example.com"]\n',
-            "agent environment.*kernel probe",
-        ),
-        ('[verifier]\nnetwork_mode = "no-network"\n', "agent environment.*kernel probe"),
-        (
-            '[verifier.environment]\nnetwork_mode = "no-network"\n',
-            "separate verifier environment.*kernel probe",
-        ),
-        (
-            '[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "no-network"\n',
-            "separate verifier environment.*kernel probe",
-        ),
+        ('[environment]\nos = "windows"\n', "Linux"),
     ],
 )
 async def test_rejects_unsupported_tasks_before_trial_create(
@@ -366,37 +353,48 @@ async def test_rejects_unsupported_tasks_before_trial_create(
 
 
 @pytest.mark.parametrize(
-    "configuration, verifier_disabled",
-    [
-        ("", False),
-        ('[verifier]\nnetwork_mode = "no-network"\n', True),
-        ('[verifier.environment]\nnetwork_mode = "no-network"\n', True),
-        ('[environment]\nos = "windows"\nnetwork_mode = "no-network"\n', False),
-        (
-            '[environment]\nos = "windows"\n[verifier.environment]\nnetwork_mode = "no-network"\n',
-            False,
-        ),
-    ],
+    "endpoint, hosts",
+    [(None, []), ("https://model.example:8443/v1?key=private", ["model.example"])],
 )
-async def test_preflight_accepts_policies_without_a_kernel_probe(
+async def test_isolates_trial_network(
     tmp_path: Path,
     execution_request: TrialExecutionRequest,
     monkeypatch: pytest.MonkeyPatch,
-    configuration: str,
-    verifier_disabled: bool,
+    endpoint: str | None,
+    hosts: list[str],
 ) -> None:
     task_dir = Path(execution_request.input_payload["harbor"]["task_path"])
-    _write_harbor_task(task_dir, configuration)
-    execution_request.agent_config["harbor"]["verifier"] = {"disable": verifier_disabled}
+    _write_harbor_task(
+        task_dir,
+        '[agent]\nnetwork_mode="allowlist"\nallowed_hosts=["other.example"]\n[verifier]\nnetwork_mode="public"\n[verifier.environment]\nnetwork_mode="public"\n',
+    )
+    original = (task_dir / "task.toml").read_bytes()
+    if endpoint:
+        monkeypatch.setenv("TREEJCODE_BASE_URL", endpoint)
+        execution_request.agent_config["harbor"]["agent"] = {
+            "env_from_host": ["TREEJCODE_BASE_URL"]
+        }
 
     async def create(config: Any, *, trial_id: UUID) -> FakeTrial:
-        assert config.task.path == task_dir
+        assert config.task.path != task_dir
+        task = harbor_runner.Task(config.task.path)
+        for section in (
+            task.config.environment,
+            task.config.agent,
+            task.config.verifier,
+            task.config.verifier.environment,
+        ):
+            assert section.network_mode.value == "no-network"
+            assert not section.allowed_hosts
+        assert config.agent.extra_allowed_hosts == hosts
+        assert "private" not in task.paths.config_path.read_text()
         assert trial_id == execution_request.trial_id
         return FakeTrial(config)
 
     monkeypatch.setattr(harbor_runner.Trial, "create", create)
     runner = HarborRunner(work_dir=tmp_path / "work")
     result = await runner.run(execution_request, LocalArtifactStore(tmp_path / "artifacts"))
+    assert (task_dir / "task.toml").read_bytes() == original
     assert result.exit_code == 0
 
 
@@ -443,7 +441,9 @@ async def test_preflight_executes_the_same_resolved_remote_task(
         )
 
     async def create(config: Any, *, trial_id: UUID) -> FakeTrial:
-        assert paths == [config.task.path]
+        assert paths[0] != config.task.path
+        assert (config.task.path / "instruction.md").read_text() == "Fix the calculator"
+        assert harbor_runner.Task(config.task.path).config.agent.network_mode.value == "no-network"
         assert config.task.git_url is None
         assert config.task.name is None
         assert config.task.source == expected_source
@@ -835,3 +835,15 @@ def test_capture_patch_includes_only_untracked_text_and_preserves_index(tmp_path
     assert b"+after" in patch and b"+new content" in patch
     assert all(item not in patch for item in (b"hidden", b"binary", b"link", b".treejcode"))
     assert (tmp_path / ".git/index").read_bytes() == index
+
+
+@pytest.mark.parametrize("endpoint", ["https://*.example.org", "invalid", "http://host:bad"])
+async def test_invalid_inference_host_fails_closed(
+    tmp_path: Path, execution_request: TrialExecutionRequest, endpoint: str
+) -> None:
+    execution_request.agent_config["harbor"]["agent_env"]["TREEJCODE_BASE_URL"] = endpoint
+    _write_harbor_task(Path(execution_request.input_payload["harbor"]["task_path"]), "")
+    with pytest.raises(FatalExecutionError, match="TREEJCODE_BASE_URL"):
+        await HarborRunner(work_dir=tmp_path / "work").run(
+            execution_request, LocalArtifactStore(tmp_path / "artifacts")
+        )

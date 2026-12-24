@@ -28,10 +28,11 @@ async def test_coding_bench(
     config = {
         "harbor": {
             "agent": {
+                "env": {"TREEJCODE_BASE_URL": "https://inference.invalid/v1"},
                 "kwargs": {
                     "upload_cli_path": str(ROOT / "tests/fixtures/treejcode_stub.py"),
-                    "extra_args": ["--profile", "v2"],
-                }
+                    "extra_args": ["--profile", "v2", "--check-offline"],
+                },
             }
         }
     }

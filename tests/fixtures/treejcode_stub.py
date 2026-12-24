@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 from pathlib import Path
 
 # The uploaded CLI has no access to the host or the oracle directory.
@@ -162,6 +163,18 @@ def apply(path, patch):
 BASELINE = {"rate_limiter.py", "validator.py", "log_agg.py"}
 
 
+def check_offline() -> None:
+    # A transparent proxy accepts the TCP handshake even for denied hosts.
+    # TEST-NET-1 and .invalid avoid depending on a real external service.
+    with socket.create_connection(("192.0.2.1", 80), timeout=5) as connection:
+        try:
+            connection.sendall(b"GET / HTTP/1.1\r\nHost: blocked.invalid\r\n\r\n")
+            if connection.recv(1):
+                raise RuntimeError("Unexpected HTTP response from blocked host")
+        except ConnectionResetError:
+            pass
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["run"])
@@ -170,7 +183,10 @@ def main() -> None:
     parser.add_argument("--cwd", type=Path, required=True)
     parser.add_argument("--model")
     parser.add_argument("--profile", choices=["v1", "v2"], default="v2")
+    parser.add_argument("--check-offline", action="store_true")
     args = parser.parse_args()
+    if args.check_offline:
+        check_offline()
     args.prompt_file.read_text()
     targets = [name for name in FIXES if (args.cwd / name).is_file()]
     if len(targets) != 1:

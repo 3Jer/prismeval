@@ -61,6 +61,8 @@ uv run python scripts/build_treejcode_bundle.py \
 
 ### 2. 在 Worker 所在终端准备配置
 
+**评测网络隔离** 由 Harbor 在 Linux Docker 容器内执行。TreeJCode 运行期间仅放行 `TREEJCODE_BASE_URL` 对应的推理主机（所有端口），未配置时禁止外部 TCP 访问。安装和验证阶段也禁止外部 TCP 访问。请提前准备离线依赖，使用专用推理域名，并在更新后重启 Worker。Docker 需要支持 Harbor 的 nftables 出站控制，无法启用时任务失败。DNS、ICMP、宿主机准备镜像和推理服务端的联网功能不受此限制。
+
 将 `TREEJCODE_API_KEY`、`TREEJCODE_BASE_URL`、`TREEJCODE_PROVIDER` 导出到进程环境。若相邻仓库已有可信的 dotenv 文件，可以通过下面的 uv 命令只为本次进程加载。提供商支持 `openai` 或 `anthropic`。需要指定模型时，在 `agent` 下增加 `model_name`。
 
 ```bash

@@ -19,10 +19,6 @@ from harbor.models.environment_type import EnvironmentType
 from harbor.models.task.config import NetworkMode, TaskOS
 from harbor.models.task.id import GitTaskId
 from harbor.models.task.task import Task
-from harbor.models.task.verifier_mode import (
-    resolve_task_verifier_mode,
-    resolve_verifier_environment_definition,
-)
 from harbor.models.trial.config import AgentConfig as TrialAgentConfig
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.models.trial.config import TaskConfig, TrialConfig
@@ -31,7 +27,7 @@ from harbor.models.trial.result import TrialResult
 from harbor.tasks.client import TaskClient
 from harbor.trial.hooks import TrialEvent, TrialHookEvent
 from harbor.trial.multi_step import MultiStepTrial
-from harbor.trial.network_policy import resolve_trial_network_plan
+from harbor.trial.network_policy import inference_endpoint_host
 from harbor.trial.trial import Trial
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
@@ -341,7 +337,8 @@ async def _build_trial_config(
         raise FatalExecutionError(f"Invalid Harbor configuration fields: {fields}") from None
 
 
-def _validate_task_before_create(config: TrialConfig, task_path: Path) -> None:
+def _isolate_task(config: TrialConfig, task_path: Path) -> TrialConfig:
+    """Apply restrictions to an attempt-local task, including remote snapshots."""
     task = Task(
         task_path,
         extra_instruction_paths=config.extra_instruction_paths,
@@ -351,42 +348,45 @@ def _validate_task_before_create(config: TrialConfig, task_path: Path) -> None:
     if task.has_steps:
         raise FatalExecutionError(_MULTISTEP_UNSUPPORTED)
 
-    verifier_definition = (
-        None
-        if config.verifier.disable
-        else resolve_verifier_environment_definition(task.config, task.paths)
-    )
-    verifier_env = verifier_definition.config if verifier_definition is not None else None
-    plan = resolve_trial_network_plan(
-        task.config,
-        config.agent,
-        config.environment,
-        config.verifier,
-        None,
-        verifier_mode=resolve_task_verifier_mode(task.config),
-        env_config=verifier_env,
-    )
+    policy = task.config
+    for section in (policy.environment, policy.agent, policy.verifier, policy.verifier.environment):
+        if section is None:
+            continue
+        if getattr(section, "os", TaskOS.LINUX) != TaskOS.LINUX:
+            raise FatalExecutionError("Harbor network isolation requires Linux containers")
+        section.network_mode = NetworkMode.NO_NETWORK
+        section.allowed_hosts = None
 
-    # Harbor's Linux Docker constructor starts a kernel probe for any non-public
-    # startup or active phase policy, before the attempt's Compose project exists.
-    agent_policies = [plan.agent_env_baseline, plan.agent_phase]
-    if not config.verifier.disable and plan.verifier_env_baseline is None:
-        agent_policies.append(plan.verifier_phase)
-    if task.config.environment.os is TaskOS.LINUX and any(
-        policy.network_mode != NetworkMode.PUBLIC for policy in agent_policies
-    ):
-        raise FatalExecutionError("Harbor agent environment policy requires a Docker kernel probe")
+    # Only the trusted agent configuration can extend the agent phase. Harbor
+    # merges extra_allowed_hosts into no-network, leaving setup and tests offline.
+    if config.agent.import_path == _TREEJCODE_AGENT:
+        endpoint = config.agent.env.get("TREEJCODE_BASE_URL")
+        if endpoint is not None:
+            host = inference_endpoint_host(endpoint)
+            if not host:
+                raise FatalExecutionError("Invalid TREEJCODE_BASE_URL for network isolation")
+            config.agent.extra_allowed_hosts = [host]
+
+    destination = config.trials_dir / "isolated" / task_path.resolve().name
     if (
-        verifier_env is not None
-        and verifier_env.os is TaskOS.LINUX
-        and any(
-            policy is not None and policy.network_mode != NetworkMode.PUBLIC
-            for policy in (plan.verifier_env_baseline, plan.verifier_phase)
-        )
+        destination.resolve().is_relative_to(task_path.resolve())
+        or task.paths.config_path.is_symlink()
     ):
-        raise FatalExecutionError(
-            "Harbor separate verifier environment policy requires a Docker kernel probe"
-        )
+        raise FatalExecutionError("Unsafe Harbor task path for network isolation")
+    shutil.copytree(task_path, destination, symlinks=True)
+    isolated_config = destination / task.paths.config_path.name
+    isolated_config.write_text(policy.model_dump_toml())
+    if policy.model_validate_toml(isolated_config.read_text()) != policy:
+        raise FatalExecutionError("Harbor task configuration changed during network isolation")
+    source = config.task.model_copy(update={"path": destination})
+    return config.model_copy(update={"task": source})
+
+
+def _prepare_trial(config: TrialConfig, trial_id: UUID) -> Trial:
+    # Harbor runs a synchronous Docker kernel probe during Trial.create().
+    assert config.task.path is not None
+    isolated = _isolate_task(config, config.task.path)
+    return asyncio.run(Trial.create(isolated, trial_id=trial_id))
 
 
 async def _create_trial(config: TrialConfig, trial_id: UUID) -> Trial:
@@ -414,9 +414,7 @@ async def _create_trial(config: TrialConfig, trial_id: UUID) -> Trial:
         source = TaskConfig(path=downloaded.path, source=provenance)
         config = config.model_copy(update={"task": source})
 
-    assert source.path is not None
-    await asyncio.to_thread(_validate_task_before_create, config, source.path)
-    return await Trial.create(config, trial_id=trial_id)
+    return await asyncio.to_thread(_prepare_trial, config, trial_id)
 
 
 def _harbor_error(error_type: str, message: str) -> Exception:
